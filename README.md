@@ -1,5 +1,17 @@
 # Dandy Harness
 
+<p align="center">
+  <a href="https://github.com/dandyArise/dandy-harness/stargazers"><img src="https://img.shields.io/github/stars/dandyArise/dandy-harness?style=flat-square" alt="GitHub stars"></a>
+  <img src="https://img.shields.io/github/languages/top/dandyArise/dandy-harness?style=flat-square" alt="Primary language">
+  <img src="https://img.shields.io/github/last-commit/dandyArise/dandy-harness?style=flat-square" alt="Last commit">
+</p>
+
+<p align="center">
+  <a href="#installer">Installer</a> ·
+  <a href="#lancer">Lancer</a> ·
+  <a href="#construire">Construire</a>
+</p>
+
 Application Harness avec une fenêtre Tauri 2. Le processus Rust démarre le moteur Node sur le port 18643 et ouvre son interface web. Les installateurs incluent Node et le moteur.
 
 ## Installer
