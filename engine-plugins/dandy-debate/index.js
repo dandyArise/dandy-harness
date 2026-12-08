@@ -8,6 +8,9 @@
 // Chaque intervention est un vrai tour de l'agent avec le modèle du rôle : la réponse porte
 // sa source, et l'app affiche le badge de son auteur.
 import { randomUUID } from 'node:crypto'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
 import { gatewayState, startGateway } from './gateway.js'
 import { isSmallTalk } from './smalltalk.js'
 
@@ -125,9 +128,17 @@ function launch(agent, state, work) {
 // ---- Mode groupe -------------------------------------------------------------------------
 // Hors débat, un message adressé à tout le monde (« à tous », « @claude »…) ou envoyé
 // pendant que /groupe est actif fait répondre Claude à son tour, après le lead.
-const groupOn = new Map() // agent.id -> boolean
+// L'interrupteur « Tous » vaut pour toutes les séances et survit au redémarrage de l'app.
+const GROUP_FILE = join(homedir(), '.dandy-harness', 'group-mode.json')
+try { gatewayState.groupOn = JSON.parse(readFileSync(GROUP_FILE, 'utf8')).on === true } catch {}
+function saveGroup() {
+  try {
+    mkdirSync(dirname(GROUP_FILE), { recursive: true })
+    writeFileSync(GROUP_FILE, JSON.stringify({ on: gatewayState.groupOn }))
+  } catch {}
+}
 const handled = new Map() // agent.id -> id du dernier message humain traité
-const TO_ALL = /(^|[\s,;:!?.])(@?tous|@?tout le monde|@all|@everyone|@claude|claude)([\s,;:!?.]|$)/i
+const TO_ALL = /(^|[\s,;:!?.])(@?tous|@?tout le monde|@all|@everyone|@claude|claude|entre vous|vous deux|débattez|discutez)([\s,;:!?.]|$)/i
 
 function textOf(message) {
   return (message?.content ?? []).filter((b) => b?.type === 'text').map((b) => b.text).join('\n')
@@ -141,10 +152,45 @@ function lastHumanTurn(agent) {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i]
     if (m?.role !== 'user') continue
+    // Contexte injecté par le moteur (heure, dossier…) : source propre au plugin, pas l'humain.
+    if (m.source?.kind !== undefined && m.source.kind !== 'user') continue
     if (ownPrompts.has(m.id)) return undefined
     return { message: m, after: messages.slice(i + 1) }
   }
   return undefined
+}
+
+
+// Échange de groupe structuré, inspiré des bonnes pratiques de délibération : chacun
+// argumente (affirmation, raison, preuve), le contradicteur reformule d'abord la position
+// adverse sous sa meilleure forme avant d'objecter, on concède ce qui est juste, et l'on
+// conclut toujours par une décision explicite (ou un arbitrage demandé à l'humain).
+// Claude parle au plus deux fois ; le lead (local, sans limite) fait le reste.
+const GROUP_ARGUE = 'Argumente : pour chaque point, une affirmation, la raison, et un exemple ou une preuve concrète. Sois bref (8 lignes au plus). N’appelle aucun outil.'
+async function runGroup(agent, state, lead, question) {
+  const topic = `Question de l’humain : « ${question} ».`
+  // 1. Claude : reformulation fidèle, accords, objection principale, alternative.
+  const objection = await speak(agent, ARCHITECT,
+    `[Groupe · Claude · objections]\nTu es Claude, l’architecte, dans une discussion d’équipe avec l’humain et le lead. ${topic} Le lead a donné sa position ci-dessus.\nRésume d’abord sa position en une phrase, sous sa forme la plus solide. Dis sur quoi tu es d’accord. Puis donne ton objection principale (ou ce qui manque) et ton alternative. ${GROUP_ARGUE}\nSi tu es d’accord sans réserve, termine par une ligne contenant uniquement : ACCORD`, 'chat')
+  if (state.stop) return
+  let consensus = agreed(objection)
+  if (!consensus) {
+    // 2. Lead : concède ce qui est juste, défend le reste, position révisée.
+    const reply = await speak(agent, lead,
+      `[Groupe · Lead · réponse]\n${topic} Réponds aux objections de l’architecte : concède explicitement ce qui est juste, défends le reste avec des arguments, puis donne ta position révisée. ${GROUP_ARGUE}\nSi vous êtes maintenant d’accord, termine par une ligne contenant uniquement : ACCORD`)
+    if (state.stop) return
+    // 3. Claude, dernier mot (sauté si le lead se range à son avis : jetons économisés).
+    if (agreed(reply)) consensus = true
+    else {
+      const last = await speak(agent, ARCHITECT,
+        `[Groupe · Claude · dernier mot]\n${topic} Dernière intervention, 4 lignes au plus : dis si la position révisée du lead te convient, et sinon le seul désaccord qui reste et pourquoi. Termine par ACCORD si tu es d’accord.`, 'chat')
+      consensus = agreed(last)
+    }
+    if (state.stop) return
+  }
+  // 4. Lead : conclusion et décision (le lead est local, la synthèse ne coûte rien).
+  await speak(agent, lead,
+    `[Groupe · Lead · conclusion]\n${topic} Conclus la discussion, sans rien ajouter de nouveau, avec exactement ces rubriques :\n**Décision** : ${consensus ? 'la position commune, en une phrase.' : 'ta recommandation, en une phrase, en signalant que l’humain doit trancher.'}\n**Pourquoi** : les 2 ou 3 arguments décisifs.\n**Points de désaccord** : ce qui reste ouvert, ou « aucun ».\n**Prochaine étape** : une action concrète.`)
 }
 
 function maybeGroupReply(agent) {
@@ -158,17 +204,19 @@ function maybeGroupReply(agent) {
   const answered = turn.after.some((m) => m?.role === 'assistant')
   const claudeAlready = turn.after.some((m) => m?.role === 'assistant' && m?.source?.provider === ARCHITECT.provider)
   if (!answered || claudeAlready) return
-  if (!groupOn.get(agent.id) && !TO_ALL.test(text)) return
+  if (!gatewayState.groupOn && !TO_ALL.test(text)) return
   handled.set(agent.id, turn.message.id)
   const state = states.get(agent.id) ?? { running: false, stop: false }
   states.set(agent.id, state)
-  launch(agent, state, () => speak(agent, ARCHITECT,
-    `[Groupe · Claude]\nTu es Claude, l’architecte de l’équipe, dans une discussion de groupe avec l’humain et le lead. L’humain a écrit à tout le monde : « ${text} ». Le lead a déjà répondu ci-dessus. Réponds à ton tour, directement et brièvement, sans répéter le lead.`, 'chat'))
+  const lead = agent.model.current?.()
+  if (!lead) return
+  launch(agent, state, () => runGroup(agent, state, { provider: lead.provider, model: lead.model }, text))
 }
 
 function toggleGroup(agent, arg) {
-  const wanted = /^(on|oui|1)$/i.test(arg) ? true : /^(off|non|0)$/i.test(arg) ? false : !groupOn.get(agent.id)
-  groupOn.set(agent.id, wanted)
+  const wanted = /^(on|oui|1)$/i.test(arg) ? true : /^(off|non|0)$/i.test(arg) ? false : !gatewayState.groupOn
+  gatewayState.groupOn = wanted
+  saveGroup()
   return { kind: 'success', text: wanted
     ? 'Mode groupe activé : Claude répondra après le lead à chacun de tes messages. /groupe off pour l’arrêter.'
     : 'Mode groupe désactivé : Claude ne répond que si tu t’adresses à tous (« à tous », « @claude »).' }

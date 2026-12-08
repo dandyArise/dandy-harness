@@ -37,7 +37,7 @@
   `;
 
   const INTERNAL = /^\s*\[(Débat|Groupe) · ([^\]]+)\]/;
-  const groupKey = () => `dh-group:${location.pathname}${location.hash}`;
+  let groupOn = false; // état réel, lu sur la passerelle
 
   const composer = () => document.querySelector('[data-composer-input="true"]');
   const sendButton = () => document.querySelector('button[aria-label="Envoyer le message"]');
@@ -90,9 +90,9 @@
       const all = button('Tous', (b) => {
         const on = b.getAttribute('aria-pressed') !== 'true';
         b.setAttribute('aria-pressed', String(on));
-        sessionStorage.setItem(groupKey(), on ? '1' : '0');
+        groupOn = on;
         submit(`/groupe ${on ? 'on' : 'off'}`);
-      }, { title: 'Claude répond aussi, après le lead, à chacun de tes messages' });
+      }, { title: 'Discussion de groupe dans toutes les séances : le lead répond, Claude objecte, le lead conclut par une décision' });
       all.className = 'dh-all';
       const stop = button('Stop', () => submit('/debat stop'), { title: 'Arrête le débat après l’intervention en cours' });
       stop.className = 'dh-stop';
@@ -104,7 +104,7 @@
       bar.append(debate, all, stop, hint, usage);
       host.insertBefore(bar, card);
     }
-    bar.querySelector('.dh-all')?.setAttribute('aria-pressed', String(sessionStorage.getItem(groupKey()) === '1'));
+    bar.querySelector('.dh-all')?.setAttribute('aria-pressed', String(groupOn));
     // Stop n'a de sens que dans une séance qui contient un débat.
     const stop = bar.querySelector('.dh-stop');
     if (stop) stop.hidden = !document.querySelector('[data-dh-internal^="Débat"]');
@@ -170,6 +170,8 @@
     if (!el) return;
     try {
       const u = await (await fetch('http://127.0.0.1:18701/usage', { cache: 'no-store' })).json();
+      groupOn = u.groupOn === true;
+      document.querySelector('.dh-debate-bar .dh-all')?.setAttribute('aria-pressed', String(groupOn));
       const part = (name, color, x) => `<b style="color:${color}">${name}</b> ${fmt(x.input + x.output)}`;
       el.innerHTML = `${part('Claude', '#e8875b', u.claude)} · ${part('Codex', '#34d399', u.codex)}`;
     } catch {

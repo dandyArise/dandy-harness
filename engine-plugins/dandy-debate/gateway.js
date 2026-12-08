@@ -34,6 +34,8 @@ export const gatewayState = {
   mode: 'chat',
   codexModel: process.env.DANDY_CODEX_MODEL || 'gpt-6.1-terra',
   codexSandbox: 'read-only',
+  /** Interrupteur « Tous » (mode groupe), lu par l'app. */
+  groupOn: false,
   usage: {
     claude: { calls: 0, input: 0, output: 0 },
     codex: { calls: 0, input: 0, output: 0 },
@@ -219,7 +221,7 @@ export function startGateway(port, logger) {
     req.on('data', (d) => { chunks.push(d) })
     req.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8')
-      if (req.method === 'GET' && req.url.startsWith('/usage')) return sendJson(res, 200, gatewayState.usage)
+      if (req.method === 'GET' && req.url.startsWith('/usage')) return sendJson(res, 200, { ...gatewayState.usage, groupOn: gatewayState.groupOn })
       if (req.method === 'GET' && req.url.startsWith('/v1/models')) {
         return sendJson(res, 200, { object: 'list', data: MODELS.map((m) => ({ ...m, object: 'model' })) })
       }
