@@ -130,7 +130,8 @@ function launch(agent, state, work) {
 // pendant que /groupe est actif fait répondre Claude à son tour, après le lead.
 // L'interrupteur « Tous » vaut pour toutes les séances et survit au redémarrage de l'app.
 const GROUP_FILE = join(homedir(), '.dandy-harness', 'group-mode.json')
-try { gatewayState.groupOn = JSON.parse(readFileSync(GROUP_FILE, 'utf8')).on === true } catch {}
+// Actif par défaut ; le fichier ne garde que le choix de l'utilisateur.
+try { gatewayState.groupOn = JSON.parse(readFileSync(GROUP_FILE, 'utf8')).on !== false } catch {}
 function saveGroup() {
   try {
     mkdirSync(dirname(GROUP_FILE), { recursive: true })

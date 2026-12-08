@@ -35,7 +35,7 @@ export const gatewayState = {
   codexModel: process.env.DANDY_CODEX_MODEL || 'gpt-6.1-terra',
   codexSandbox: 'read-only',
   /** Interrupteur « Tous » (mode groupe), lu par l'app. */
-  groupOn: false,
+  groupOn: true,
   usage: {
     claude: { calls: 0, input: 0, output: 0 },
     codex: { calls: 0, input: 0, output: 0 },
