@@ -20,7 +20,7 @@ Les commandes restent disponibles en secours :
 | `/debat relancer [consigne]` | Relance 3 allers-retours sur la même séance, avec une consigne facultative. |
 | `/debat valider` | Codex implémente la spec, Claude relit, Codex corrige une fois au plus, Claude relit encore. |
 | `/debat stop` | Arrête après l'intervention en cours. |
-| `/groupe [on|off]` | Active ou coupe le mode groupe. |
+| `/groupe on` · `/groupe off` | Active ou coupe le mode groupe. |
 
 Claude et Codex passent par une passerelle locale compatible OpenAI (`gateway.js`,
 `127.0.0.1:18701`, port modifiable par `DANDY_DEBATE_PORT`) qui appelle `claude -p` et
