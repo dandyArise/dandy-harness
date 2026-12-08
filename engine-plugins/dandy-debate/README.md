@@ -6,7 +6,7 @@ Le PO (le modèle choisi dans la séance, par exemple Qwen via LM Studio) et l'a
 Dans l'app, tout se fait sans taper de commande (script `src/debate-ui.js`) :
 
 - **Débattre**, au-dessus du champ de saisie, lance un débat sur le texte saisi.
-- **Tous** (actif par défaut) : le lead répond, Claude objecte, le lead conclut par une décision.
+- **Tous** (actif par défaut) : le modèle de la séance répond, Claude objecte, le modèle de la séance conclut par une décision. Aucun rôle n'est imposé : tu les attribues dans ton message si tu veux. Les réponses restent courtes (quelques phrases).
   Sans l'interrupteur, Claude répond quand tu t'adresses à tous (« à tous », « @claude »).
 - **Stop** arrête un débat en cours.
 - Sous la spec du PO, **Valider la spec** et **Relancer le débat**.
@@ -61,7 +61,7 @@ Le compteur « Claude · Codex » à droite des boutons totalise les jetons depu
      streamIdleTimeoutMs: 3600000
      models:
        - id: claude
-         name: Claude (architecte)
+         name: Claude
    codex-cli:
      displayName: Codex
      api: openai-completions
@@ -92,7 +92,7 @@ Le compteur « Claude · Codex » à droite des boutons totalise les jetons depu
 
 ## Mode Discussion (profil, recommandé par défaut)
 
-En discussion, le lead n'a besoin ni d'AGENTS.md, ni des skills, ni des outils : avec eux,
+En discussion, le modèle de la séance n'a besoin ni d'AGENTS.md, ni des skills, ni des outils : avec eux,
 un simple « hello » coûtait 12 000 à 15 000 jetons ; sans, environ 2 000. Dans
 `cordis.patch.yml`, mettre `default: discussion` et `selectedDefault: discussion` sous
 `agent-preset-registry`, puis ajouter :
@@ -111,9 +111,10 @@ un simple « hello » coûtait 12 000 à 15 000 jetons ; sans, environ 2 000. Da
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: >-
-                Tu es le lead d'une petite équipe (toi, Claude l'architecte, Codex le
-                développeur, et l'humain qui décide). Réponds en français, directement
-                et brièvement. Tu n'as pas d'outils dans ce mode : raisonne et argumente.
+                Tu discutes avec l'humain, Claude et Codex. Aucun rôle n'est imposé :
+                l'humain en attribue s'il le souhaite, et tu tiens alors le tien. Réponds en
+                français, en quelques phrases ; développe seulement si c'est vraiment utile.
+                Tu n'as pas d'outils dans ce mode : raisonne et argumente.
           - id: compaction
             name: cordis:group
             group: true

@@ -1,5 +1,5 @@
 // Badges d'agent dans les conversations : on voit d'un coup d'œil qui parle.
-// - Réponses de l'agent principal : « <agent> · lead », d'après le modèle qui a réellement
+// - Réponses de l'agent principal : « <agent> » (sans rôle imposé), d'après le modèle qui a réellement
 //   produit chaque message (attributs data-chat-source-* posés par le moteur)
 // - Appels de sous-agents : outils subagent_claude_code (Claude) et subagent_codex (Codex)
 // Sans source (message en cours de streaming), on se rabat sur le modèle choisi dans la séance.
@@ -46,10 +46,16 @@
     el.style.setProperty('--dh-agent-color', agent.color);
   };
 
-  // Rôle affiché : l'architecte et le développeur du mode Débat passent par les fournisseurs
-  // claude-cli / codex-cli ; tout autre modèle est le lead de la séance.
-  const ROLES = { 'claude-cli': 'architecte', 'codex-cli': 'dev' };
-  const lead = (agent, provider) => ({ label: `${agent.label} · ${ROLES[provider] || 'lead'}`, color: agent.color });
+  // Pas de rôle affiché : c'est l'humain qui attribue les rôles. Pour LM Studio on précise
+  // seulement la famille du modèle (« LM Studio · Qwen »).
+  const family = (model) => {
+    const base = String(model || '').split('/').pop().split(/[-_:\s.]/)[0].replace(/\d+$/, '');
+    return base ? base[0].toUpperCase() + base.slice(1) : '';
+  };
+  const lead = (agent, provider, model) => {
+    const fam = agent === AGENTS.lmstudio ? family(model) : '';
+    return { label: fam ? `${agent.label} · ${fam}` : agent.label, color: agent.color };
+  };
 
   const refresh = () => {
     // Modèle choisi dans la séance : sert seulement pendant le streaming, avant que le
@@ -60,8 +66,9 @@
       : null;
     document.querySelectorAll(ASSISTANT).forEach((el) => {
       const provider = el.getAttribute('data-chat-source-provider');
-      const agent = provider ? agentFor(provider, el.getAttribute('data-chat-source-model') || '') : selected;
-      if (agent) tag(el, lead(agent, provider));
+      const model = provider ? el.getAttribute('data-chat-source-model') || '' : current?.getAttribute('data-model-id');
+      const agent = provider ? agentFor(provider, model) : selected;
+      if (agent) tag(el, lead(agent, provider, model));
     });
     document.querySelectorAll('[data-tool="subagent_claude_code"]').forEach((el) => tag(el, AGENTS.claude));
     document.querySelectorAll('[data-tool="subagent_codex"]').forEach((el) => tag(el, AGENTS.codex));

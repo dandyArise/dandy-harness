@@ -77,7 +77,7 @@ async function summarize(lines, apiKey) {
 }
 
 /** Prompt minimal : résumé du début du fil + derniers messages + consigne. */
-const WORD_BUDGET = { greet: 30, chat: 150, debate: 300, review: 500 }
+const WORD_BUDGET = { greet: 30, chat: 80, debate: 300, review: 500 }
 const budget = () => process.env.DANDY_WORD_BUDGET === '0' ? '' : `\n(Longueur : ${WORD_BUDGET[gatewayState.mode] ?? WORD_BUDGET.chat} mots au plus.)`
 
 /** Messages utiles du fil : ni consignes système, ni contexte injecté par le moteur. */

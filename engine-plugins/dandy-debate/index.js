@@ -169,31 +169,33 @@ function lastHumanTurn(agent) {
 // Cadre posé d'emblée : l'équipe sait ce qu'elle accepte et refuse, sans le renégocier à
 // chaque relance (objection soulevée par l'architecte lors d'un test).
 const GROUP_FRAME = 'Si la question est ambiguë ou sensible, commence par une ligne « Cadre : … » qui dit comment vous la traitez (par exemple fiction, jeu, analyse ou débat d’idées) et ce qui est hors limites (par exemple un plan visant des personnes réelles).'
-const GROUP_ARGUE = 'Argumente : pour chaque point, une affirmation, la raison, et un exemple ou une preuve concrète. Sois bref (8 lignes au plus). N’appelle aucun outil.'
+// Pas de rôles imposés en discussion : c'est l'humain qui les attribue s'il le souhaite.
+const GROUP_ROLES = 'Aucun rôle n’est imposé : si l’humain t’en a attribué un dans la discussion, tiens-le.'
+const GROUP_ARGUE = 'Sois bref : quelques phrases, avec une raison concrète par point ; développe seulement si c’est vraiment utile. N’appelle aucun outil.'
 async function runGroup(agent, state, lead, question) {
   const topic = `Question de l’humain : « ${question} ».`
   // 1. Claude : reformulation fidèle, accords, objection principale, alternative.
   const objection = await speak(agent, ARCHITECT,
-    `[Groupe · Claude · objections]\nTu es Claude, l’architecte, dans une discussion d’équipe avec l’humain et le lead. ${topic} Le lead a donné sa position ci-dessus.\nRésume d’abord sa position en une phrase, sous sa forme la plus solide. Dis sur quoi tu es d’accord. Puis donne ton objection principale (ou ce qui manque) et ton alternative. Si le lead n’a pas posé de cadre alors que la question est ambiguë ou sensible, propose-le. ${GROUP_ARGUE}\nSi tu es d’accord sans réserve, termine par une ligne contenant uniquement : ACCORD`, 'chat')
+    `[Groupe · Claude · objections]\nTu es Claude, dans une discussion avec l’humain et LM Studio. ${GROUP_ROLES} ${topic} LM Studio a donné sa position ci-dessus.\nRésume-la en une phrase, sous sa forme la plus solide, dis sur quoi tu es d’accord, puis ton objection principale (ou ce qui manque) et ton alternative. Si la question est ambiguë ou sensible et qu’aucun cadre n’est posé, propose-le. ${GROUP_ARGUE}\nSi tu es d’accord sans réserve, termine par une ligne contenant uniquement : ACCORD`, 'chat')
   if (state.stop) return
   let consensus = agreed(objection)
   if (!consensus) {
     // 2. Lead : concède ce qui est juste, défend le reste, position révisée.
     const reply = await speak(agent, lead,
-      `[Groupe · Lead · réponse]\n${topic} Réponds aux objections de l’architecte : concède explicitement ce qui est juste, défends le reste avec des arguments, puis donne ta position révisée. ${GROUP_FRAME} ${GROUP_ARGUE}\nSi vous êtes maintenant d’accord, termine par une ligne contenant uniquement : ACCORD`)
+      `[Groupe · LM Studio · réponse]\n${topic} ${GROUP_ROLES} Réponds aux objections de Claude : concède ce qui est juste, défends le reste, puis donne ta position révisée. ${GROUP_FRAME} ${GROUP_ARGUE}\nSi vous êtes maintenant d’accord, termine par une ligne contenant uniquement : ACCORD`)
     if (state.stop) return
     // 3. Claude, dernier mot (sauté si le lead se range à son avis : jetons économisés).
     if (agreed(reply)) consensus = true
     else {
       const last = await speak(agent, ARCHITECT,
-        `[Groupe · Claude · dernier mot]\n${topic} Dernière intervention, 4 lignes au plus : dis si la position révisée du lead te convient, et sinon le seul désaccord qui reste et pourquoi. Termine par ACCORD si tu es d’accord.`, 'chat')
+        `[Groupe · Claude · dernier mot]\n${topic} Dernière intervention, 2 ou 3 phrases : dis si la position révisée de LM Studio te convient, et sinon le seul désaccord qui reste et pourquoi. Termine par ACCORD si tu es d’accord.`, 'chat')
       consensus = agreed(last)
     }
     if (state.stop) return
   }
   // 4. Lead : conclusion et décision (le lead est local, la synthèse ne coûte rien).
   await speak(agent, lead,
-    `[Groupe · Lead · conclusion]\n${topic} Conclus la discussion, sans rien ajouter de nouveau, avec exactement ces rubriques :\n**Décision** : ${consensus ? 'la position commune, en une phrase.' : 'ta recommandation, en une phrase, en signalant que l’humain doit trancher.'}\n**Pourquoi** : les 2 ou 3 arguments décisifs.\n**Points de désaccord** : ce qui reste ouvert, ou « aucun ».\n**Cadre** : le cadre retenu et ses limites, ou « sans objet ».\n**Prochaine étape** : une action concrète ; si la question reste ambiguë, repose-la à l’humain avec 2 ou 3 cadres au choix.`)
+    `[Groupe · LM Studio · conclusion]\n${topic} Conclus en quelques lignes, sans rien ajouter de nouveau :\n**Décision** : ${consensus ? 'la position commune, en une phrase.' : 'ta recommandation, en une phrase, en signalant que l’humain doit trancher.'}\n**Pourquoi** : les arguments décisifs, en une ou deux phrases.\n**Reste ouvert** : seulement s’il reste un désaccord ou un cadre à rappeler.\n**Prochaine étape** : une action concrète ; si la question reste ambiguë, repose-la à l’humain avec 2 ou 3 cadres au choix.`)
 }
 
 function maybeGroupReply(agent) {
@@ -216,7 +218,7 @@ function maybeGroupReply(agent) {
   if (isSmallTalk(text)) {
     launch(agent, state, () => speak(agent, ARCHITECT,
       `[Groupe · Claude]
-Tu es Claude, l’architecte de l’équipe. L’humain a écrit : « ${text} ». Le lead a déjà répondu. Réponds à ton tour en une seule phrase courte, sans répéter le lead.`, 'greet'))
+Tu es Claude. L’humain a écrit : « ${text} ». LM Studio a déjà répondu. Réponds à ton tour en une seule phrase courte, sans répéter le lead.`, 'greet'))
     return
   }
   launch(agent, state, () => runGroup(agent, state, { provider: lead.provider, model: lead.model }, text))
@@ -227,7 +229,7 @@ function toggleGroup(agent, arg) {
   gatewayState.groupOn = wanted
   saveGroup()
   return { kind: 'success', text: wanted
-    ? 'Mode groupe activé : Claude répondra après le lead à chacun de tes messages. /groupe off pour l’arrêter.'
+    ? 'Mode groupe activé : Claude répondra après le modèle de la séance à chacun de tes messages. /groupe off pour l’arrêter.'
     : 'Mode groupe désactivé : Claude ne répond que si tu t’adresses à tous (« à tous », « @claude »).' }
 }
 
@@ -282,7 +284,7 @@ export function apply(ctx) {
   ctx.commands.register({
     definitionId: 'dandy-group',
     name: 'groupe',
-    description: 'Discussion de groupe : Claude répond après le lead à chaque message',
+    description: 'Discussion de groupe : Claude répond après le modèle de la séance à chaque message',
     input: { hint: '[on | off]' },
     handler: (invocation) => toggleGroup(invocation.agent, invocation.rawInput.trim()),
   })
