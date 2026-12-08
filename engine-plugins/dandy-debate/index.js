@@ -1,0 +1,164 @@
+// Mode Débat de Dandy Harness.
+//   /debat <besoin>            PO (modèle de la séance, LM Studio) et architecte (Claude Code)
+//                              parlent à tour de rôle, 3 allers-retours max, puis le PO
+//                              rédige la spec.
+//   /debat relancer [consigne] 3 nouveaux allers-retours, avec une consigne facultative.
+//   /debat valider             Codex implémente la spec, Claude relit ; une correction max.
+//   /debat stop                Arrête le débat après l'intervention en cours.
+// Chaque intervention est un vrai tour de l'agent avec le modèle du rôle : la réponse porte
+// sa source, et l'app affiche le badge de son auteur.
+import { randomUUID } from 'node:crypto'
+import { gatewayState, startGateway } from './gateway.js'
+
+export const name = 'dandy-debate'
+export const inject = ['commands']
+
+const PORT = Number(process.env.DANDY_DEBATE_PORT || 18701)
+const MAX_ROUNDS = 3
+const ARCHITECT = { provider: 'claude-cli', model: 'claude' }
+const DEVELOPER = { provider: 'codex-cli', model: 'codex' }
+const USAGE = 'Usage : /debat <besoin> | /debat relancer [consigne] | /debat valider | /debat stop'
+
+const states = new Map()
+
+function userMessage(text) {
+  return Object.freeze({
+    id: randomUUID(),
+    role: 'user',
+    content: Object.freeze([Object.freeze({ type: 'text', text })]),
+    source: Object.freeze({ kind: 'user' }),
+  })
+}
+
+function cwdOf(agent) {
+  const header = agent?.session?.header
+  return header?.cwd ?? header?.meta?.cwd ?? agent?.options?.cwd
+}
+
+/** Dernier texte produit par l'assistant dans la séance (pour détecter l'accord). */
+function lastAssistantText(agent) {
+  let messages
+  try { messages = agent.session.deriveMessages() } catch { return '' }
+  if (!Array.isArray(messages)) return ''
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (m?.role === 'assistant') {
+      return (m.content ?? []).filter((b) => b?.type === 'text').map((b) => b.text).join('\n')
+    }
+  }
+  return ''
+}
+
+const agreed = (text) => /(^|\n)\s*\**ACCORD\**\s*\.?\s*$/i.test(text.trim())
+
+/** Joue un tour : sélectionne le modèle du rôle, poste la consigne, attend la fin. */
+async function speak(agent, selection, prompt) {
+  gatewayState.cwd = cwdOf(agent)
+  agent.model.select(selection)
+  agent.followup(userMessage(prompt))
+  for (let i = 0; i < 50 && agent.status !== 'running'; i++) await new Promise((r) => setTimeout(r, 100))
+  await agent.whenIdle()
+  return lastAssistantText(agent)
+}
+
+const PO_RULES = 'Tu es le Product Owner / chef de projet de l’équipe (rôle « po »). Concentre-toi sur le besoin, la valeur, les user stories et les critères d’acceptation. N’appelle aucun outil ni sous-agent : réponds directement, de façon concise.'
+const ARCH_RULES = 'Tu es l’architecte / tech lead de l’équipe (rôle « architect »). Challenge la proposition du PO : faisabilité, architecture, risques, alternatives. Tu peux lire le code du dossier courant si utile, sans le modifier. Réponds de façon concise.'
+const AGREE = 'Si tu es d’accord sans réserve avec la proposition actuelle, termine ton message par une dernière ligne contenant uniquement : ACCORD'
+
+async function runRounds(agent, state, opening) {
+  let poAgreed = false
+  let archAgreed = false
+  for (let round = 1; round <= MAX_ROUNDS && !state.stop; round++) {
+    const poText = await speak(agent, state.po,
+      `[Débat · tour ${round}/${MAX_ROUNDS} · PO]\n${PO_RULES}\n${round === 1 ? opening : 'Réagis à la dernière intervention de l’architecte.'}\n${AGREE}`)
+    poAgreed = agreed(poText)
+    if (state.stop) break
+    if (round > 1 && poAgreed && archAgreed) break
+    const archText = await speak(agent, ARCHITECT,
+      `[Débat · tour ${round}/${MAX_ROUNDS} · Architecte]\n${ARCH_RULES}\nRéponds à la dernière intervention du PO.\n${AGREE}`)
+    archAgreed = agreed(archText)
+    if (poAgreed && archAgreed) break
+  }
+  if (state.stop) return
+  await speak(agent, state.po,
+    `[Débat · Spécification · PO]\n${PO_RULES}\nRédige la spécification consolidée issue du débat : contexte, user stories, critères d’acceptation, décisions d’architecture retenues, hors périmètre, points ouverts. ${poAgreed && archAgreed ? 'Le PO et l’architecte sont d’accord.' : 'Le débat s’est arrêté à la limite de tours sans accord complet : liste les désaccords restants.'}\nTermine par : « Valider : /debat valider · Relancer : /debat relancer [consigne] ».`)
+}
+
+async function runImplementation(agent, state) {
+  gatewayState.codexSandbox = 'workspace-write'
+  try {
+    const impl = `Tu es le développeur (rôle « dev »). Implémente dans le dossier courant la spécification validée par l’humain (dernier message « Spécification » du PO ci-dessus), avec les tests. Termine par un résumé des fichiers modifiés et des tests lancés.`
+    await speak(agent, DEVELOPER, `[Débat · Implémentation · Codex]\n${impl}`)
+    if (state.stop) return
+    const review = `[Débat · Revue · Architecte]\n${ARCH_RULES}\nRelis le travail du développeur dans le dossier courant (git diff) au regard de la spécification. Si tout est bon, termine par une ligne contenant uniquement : APPROUVÉ. Sinon, liste précisément les corrections à faire.`
+    const verdict = await speak(agent, ARCHITECT, review)
+    if (state.stop || /(^|\n)\s*\**APPROUV[ÉE]\**\s*$/i.test(verdict.trim())) return
+    await speak(agent, DEVELOPER, '[Débat · Corrections · Codex]\nApplique les corrections demandées par l’architecte dans sa dernière revue, puis résume ce que tu as changé.')
+    if (state.stop) return
+    await speak(agent, ARCHITECT, `${review}\n(Seconde et dernière revue : ensuite la main revient à l’humain.)`)
+  } finally {
+    gatewayState.codexSandbox = 'read-only'
+  }
+}
+
+function launch(agent, state, work) {
+  state.running = true
+  state.stop = false
+  const restore = agent.model.current?.()
+  work()
+    .catch((e) => agent.ctx?.logger?.('dandy-debate')?.warn?.(e))
+    .finally(() => {
+      state.running = false
+      if (restore) agent.model.select(restore)
+    })
+}
+
+function handle(invocation) {
+  const agent = invocation.agent
+  const input = invocation.rawInput.trim()
+  const [verb, ...rest] = input.split(/\s+/)
+  const arg = input.slice(verb.length).trim()
+  let state = states.get(agent.id)
+  const command = (verb || '').toLowerCase()
+
+  if (command === 'stop') {
+    if (!state?.running) return { kind: 'success', text: 'Aucun débat en cours.' }
+    state.stop = true
+    return { kind: 'success', text: 'Le débat s’arrêtera après l’intervention en cours.' }
+  }
+  if (state?.running) return { kind: 'error', text: 'Un débat est déjà en cours. /debat stop pour l’arrêter.' }
+  if (!input) return { kind: 'error', text: USAGE }
+
+  if (command === 'valider') {
+    if (!state) return { kind: 'error', text: 'Aucune spécification à valider : lance d’abord /debat <besoin>.' }
+    launch(agent, state, () => runImplementation(agent, state))
+    return { kind: 'success', text: 'Spécification validée : Codex implémente, puis Claude relit.' }
+  }
+  if (command === 'relancer') {
+    if (!state) return { kind: 'error', text: 'Aucun débat à relancer : lance d’abord /debat <besoin>.' }
+    const opening = arg
+      ? `L’humain relance le débat avec cette consigne : « ${arg} ». Reprends à partir de là.`
+      : 'L’humain relance le débat pour de nouveaux allers-retours : reprends là où vous en étiez.'
+    launch(agent, state, () => runRounds(agent, state, opening))
+    return { kind: 'success', text: `Débat relancé pour ${MAX_ROUNDS} allers-retours au maximum.` }
+  }
+
+  const current = agent.model.current?.()
+  if (!current) return { kind: 'error', text: 'Choisis d’abord le modèle du PO dans le sélecteur de modèle.' }
+  state = { po: { provider: current.provider, model: current.model }, running: false, stop: false }
+  states.set(agent.id, state)
+  launch(agent, state, () => runRounds(agent, state, `Voici le besoin exprimé par l’humain : « ${input} ». Ouvre le débat avec ton analyse.`))
+  return { kind: 'success', text: `Débat lancé : PO (${current.model}) ↔ architecte (Claude), ${MAX_ROUNDS} allers-retours au maximum.` }
+}
+
+export function apply(ctx) {
+  const stop = startGateway(PORT, ctx.logger?.('dandy-debate'))
+  ctx.on?.('dispose', stop)
+  ctx.commands.register({
+    definitionId: 'dandy-debate',
+    name: 'debat',
+    description: 'Débat PO ↔ architecte, puis implémentation par Codex après validation',
+    input: { hint: '<besoin> | relancer [consigne] | valider | stop' },
+    handler: (invocation) => handle(invocation),
+  })
+}

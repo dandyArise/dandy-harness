@@ -1,0 +1,10 @@
+{
+  "name": "dandy-debate",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Mode Débat de Dandy Harness : PO (LM Studio) et architecte (Claude Code) parlent à tour de rôle, puis Codex implémente après validation humaine.",
+  "type": "module",
+  "main": "index.js",
+  "exports": { ".": "./index.js" },
+  "license": "MIT"
+}
