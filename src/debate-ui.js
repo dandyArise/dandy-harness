@@ -20,6 +20,12 @@
     .dh-debate-bar .dh-hint { font: 12px system-ui, sans-serif; opacity: .55; }
     .dh-debate-bar .dh-usage { margin-left: auto; font: 11px system-ui, sans-serif; opacity: .6; }
     .dh-usage b { font-weight: 600; }
+    .dh-retry {
+      margin-left: 8px; font: 600 14px/22px system-ui, sans-serif; padding: 0 9px; border-radius: 999px;
+      border: 1px solid color-mix(in srgb, currentColor 30%, transparent); background: transparent;
+      color: inherit; cursor: pointer; opacity: .8;
+    }
+    .dh-retry:hover { opacity: 1; }
     .dh-spec-actions { display: flex; gap: 6px; margin: 8px 0 4px; }
     .dh-spec-actions button.dh-primary { color: #34d399; border-color: #34d399; }
     [data-dh-internal] > * { display: none !important; }
@@ -131,7 +137,30 @@
       actions.append(ok, again);
       node.appendChild(actions);
     });
+    addRetryArrows();
     ensureBar();
+  };
+
+  // Flèche « relancer » sur un tour échoué : renvoie le message de l'humain de ce tour.
+  const humanTextBefore = (row) => {
+    const turn = row.closest('[data-chat-turn]')?.getAttribute('data-chat-turn');
+    const users = [...document.querySelectorAll('[data-chat-flow-kind="user"]')]
+      .filter((u) => !u.hasAttribute('data-dh-internal'));
+    const own = turn ? users.filter((u) => u.getAttribute('data-chat-turn') === turn).pop() : undefined;
+    const before = own ?? users.filter((u) => u.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING).pop();
+    return before?.querySelector('[data-message-bubble]')?.textContent?.trim();
+  };
+
+  const addRetryArrows = () => {
+    document.querySelectorAll('[role="status"]').forEach((row) => {
+      if (row.querySelector('.dh-retry') || !/Ce tour a échoué|Turn failed/.test(row.textContent || '')) return;
+      const retry = button('↻', () => {
+        const text = humanTextBefore(row);
+        if (text) submit(text);
+      }, { title: 'Relancer : renvoie ton message de ce tour' });
+      retry.className = 'dh-retry';
+      row.appendChild(retry);
+    });
   };
 
   // Jetons consommés par Claude et Codex (compteur de la passerelle dandy-debate).
