@@ -61,3 +61,18 @@ est collée dans une page locale qui appelle `post_message` à sa place.
 
 L'URL du tunnel rapide change à chaque lancement : mettre à jour le connecteur, ou passer
 à un tunnel nommé Cloudflare / un domaine ngrok fixe si le test est concluant.
+
+## Rôle PO tenu par un modèle local (LM Studio)
+
+```powershell
+python scripts/lmstudio_po.py "Lis le fil demo et réponds à l'architecte" --role po
+```
+
+Le pont lit les outils du bus (tools/list), les donne au modèle chargé dans LM Studio
+via l'API compatible OpenAI (`/v1/chat/completions`), exécute chaque appel d'outil sur le
+bus puis renvoie le résultat au modèle. Aucun quota ni tunnel.
+
+L'intégration MCP native de LM Studio (`integrations` de `/api/v1/chat`) refuse les
+serveurs à adresse locale (« We only allow public addresses for dynamic remote MCP
+connections »), d'où ce pont. Testé le 2026-12-08 avec `qwen/qwen4-35b-a3b` : lecture
+du fil `chatgpt-test` puis réponse `author=po` correcte, 2 appels d'outils, 10 s.
