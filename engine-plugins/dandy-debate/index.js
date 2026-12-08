@@ -21,9 +21,13 @@ const USAGE = 'Usage : /debat <besoin> | /debat relancer [consigne] | /debat val
 
 const states = new Map()
 
+const ownPrompts = new Set()
+
 function userMessage(text) {
+  const id = randomUUID()
+  ownPrompts.add(id)
   return Object.freeze({
-    id: randomUUID(),
+    id,
     role: 'user',
     content: Object.freeze([Object.freeze({ type: 'text', text })]),
     source: Object.freeze({ kind: 'user' }),
@@ -81,7 +85,7 @@ async function runRounds(agent, state, opening) {
   }
   if (state.stop) return
   await speak(agent, state.po,
-    `[Débat · Spécification · PO]\n${PO_RULES}\nRédige la spécification consolidée issue du débat : contexte, user stories, critères d’acceptation, décisions d’architecture retenues, hors périmètre, points ouverts. ${poAgreed && archAgreed ? 'Le PO et l’architecte sont d’accord.' : 'Le débat s’est arrêté à la limite de tours sans accord complet : liste les désaccords restants.'}\nTermine par : « Valider : /debat valider · Relancer : /debat relancer [consigne] ».`)
+    `[Débat · Spécification · PO]\n${PO_RULES}\nRédige la spécification consolidée issue du débat : contexte, user stories, critères d’acceptation, décisions d’architecture retenues, hors périmètre, points ouverts. ${poAgreed && archAgreed ? 'Le PO et l’architecte sont d’accord.' : 'Le débat s’est arrêté à la limite de tours sans accord complet : liste les désaccords restants.'}\nN’ajoute aucune instruction sur les commandes : l’humain valide ou relance avec les boutons de l’app.`)
 }
 
 async function runImplementation(agent, state) {
@@ -111,6 +115,57 @@ function launch(agent, state, work) {
       state.running = false
       if (restore) agent.model.select(restore)
     })
+}
+
+
+// ---- Mode groupe -------------------------------------------------------------------------
+// Hors débat, un message adressé à tout le monde (« à tous », « @claude »…) ou envoyé
+// pendant que /groupe est actif fait répondre Claude à son tour, après le lead.
+const groupOn = new Map() // agent.id -> boolean
+const handled = new Map() // agent.id -> id du dernier message humain traité
+const TO_ALL = /(^|[\s,;:!?.])(@?tous|@?tout le monde|@all|@everyone|@claude|claude)([\s,;:!?.]|$)/i
+
+function textOf(message) {
+  return (message?.content ?? []).filter((b) => b?.type === 'text').map((b) => b.text).join('\n')
+}
+
+/** Dernier message humain (hors consignes postées par ce plugin) et ce qui le suit. */
+function lastHumanTurn(agent) {
+  let messages
+  try { messages = agent.session.deriveMessages() } catch { return undefined }
+  if (!Array.isArray(messages)) return undefined
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (m?.role !== 'user') continue
+    if (ownPrompts.has(m.id)) return undefined
+    return { message: m, after: messages.slice(i + 1) }
+  }
+  return undefined
+}
+
+function maybeGroupReply(agent) {
+  if (!agent?.id || agent.status !== 'idle' || states.get(agent.id)?.running) return
+  const turn = lastHumanTurn(agent)
+  if (!turn || handled.get(agent.id) === turn.message.id) return
+  const text = textOf(turn.message).trim()
+  if (!text || text.startsWith('/')) return
+  const answered = turn.after.some((m) => m?.role === 'assistant')
+  const claudeAlready = turn.after.some((m) => m?.role === 'assistant' && m?.source?.provider === ARCHITECT.provider)
+  if (!answered || claudeAlready) return
+  if (!groupOn.get(agent.id) && !TO_ALL.test(text)) return
+  handled.set(agent.id, turn.message.id)
+  const state = states.get(agent.id) ?? { running: false, stop: false }
+  states.set(agent.id, state)
+  launch(agent, state, () => speak(agent, ARCHITECT,
+    `[Groupe · Claude]\nTu es Claude, l’architecte de l’équipe, dans une discussion de groupe avec l’humain et le lead. L’humain a écrit à tout le monde : « ${text} ». Le lead a déjà répondu ci-dessus. Réponds à ton tour, directement et brièvement, sans répéter le lead.`))
+}
+
+function toggleGroup(agent, arg) {
+  const wanted = /^(on|oui|1)$/i.test(arg) ? true : /^(off|non|0)$/i.test(arg) ? false : !groupOn.get(agent.id)
+  groupOn.set(agent.id, wanted)
+  return { kind: 'success', text: wanted
+    ? 'Mode groupe activé : Claude répondra après le lead à chacun de tes messages. /groupe off pour l’arrêter.'
+    : 'Mode groupe désactivé : Claude ne répond que si tu t’adresses à tous (« à tous », « @claude »).' }
 }
 
 function handle(invocation) {
@@ -161,4 +216,18 @@ export function apply(ctx) {
     input: { hint: '<besoin> | relancer [consigne] | valider | stop' },
     handler: (invocation) => handle(invocation),
   })
+  ctx.commands.register({
+    definitionId: 'dandy-group',
+    name: 'groupe',
+    description: 'Discussion de groupe : Claude répond après le lead à chaque message',
+    input: { hint: '[on | off]' },
+    handler: (invocation) => toggleGroup(invocation.agent, invocation.rawInput.trim()),
+  })
+  ctx.on('agent/status', ({ agent, status }) => {
+    if (status !== 'idle') return
+    // Laisse le moteur finir d'écrire le tour avant de lire la séance.
+    setTimeout(() => {
+      try { maybeGroupReply(agent) } catch (e) { ctx.logger?.('dandy-debate')?.warn?.(e) }
+    }, 300)
+  }, { global: true })
 }

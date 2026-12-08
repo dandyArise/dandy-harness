@@ -3,12 +3,24 @@
 Le PO (le modèle choisi dans la séance, par exemple Qwen via LM Studio) et l'architecte
 (Claude Code) parlent chacun leur tour, en messages séparés portant le badge de leur auteur.
 
+Dans l'app, tout se fait sans taper de commande (script `src/debate-ui.js`) :
+
+- **Débattre**, au-dessus du champ de saisie, lance un débat sur le texte saisi.
+- **Tous** active le mode groupe : Claude répond après le lead à chacun de tes messages.
+  Sans l'interrupteur, Claude répond quand tu t'adresses à tous (« à tous », « @claude »).
+- **Stop** arrête un débat en cours.
+- Sous la spec du PO, **Valider la spec** et **Relancer le débat**.
+- Les consignes internes du débat sont repliées en une ligne (« Débat · tour 1/3 · PO »).
+
+Les commandes restent disponibles en secours :
+
 | Commande | Effet |
 | --- | --- |
 | `/debat <besoin>` | 3 allers-retours au plus (moins si les deux écrivent `ACCORD`), puis le PO rédige la spec. |
 | `/debat relancer [consigne]` | Relance 3 allers-retours sur la même séance, avec une consigne facultative. |
 | `/debat valider` | Codex implémente la spec, Claude relit, Codex corrige une fois au plus, Claude relit encore. |
 | `/debat stop` | Arrête après l'intervention en cours. |
+| `/groupe [on|off]` | Active ou coupe le mode groupe. |
 
 Claude et Codex passent par une passerelle locale compatible OpenAI (`gateway.js`,
 `127.0.0.1:18701`, port modifiable par `DANDY_DEBATE_PORT`) qui appelle `claude -p` et

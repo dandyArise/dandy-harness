@@ -46,7 +46,10 @@
     el.style.setProperty('--dh-agent-color', agent.color);
   };
 
-  const lead = (agent) => ({ label: `${agent.label} · lead`, color: agent.color });
+  // Rôle affiché : l'architecte et le développeur du mode Débat passent par les fournisseurs
+  // claude-cli / codex-cli ; tout autre modèle est le lead de la séance.
+  const ROLES = { 'claude-cli': 'architecte', 'codex-cli': 'dev' };
+  const lead = (agent, provider) => ({ label: `${agent.label} · ${ROLES[provider] || 'lead'}`, color: agent.color });
 
   const refresh = () => {
     // Modèle choisi dans la séance : sert seulement pendant le streaming, avant que le
@@ -58,7 +61,7 @@
     document.querySelectorAll(ASSISTANT).forEach((el) => {
       const provider = el.getAttribute('data-chat-source-provider');
       const agent = provider ? agentFor(provider, el.getAttribute('data-chat-source-model') || '') : selected;
-      if (agent) tag(el, lead(agent));
+      if (agent) tag(el, lead(agent, provider));
     });
     document.querySelectorAll('[data-tool="subagent_claude_code"]').forEach((el) => tag(el, AGENTS.claude));
     document.querySelectorAll('[data-tool="subagent_codex"]').forEach((el) => tag(el, AGENTS.codex));
