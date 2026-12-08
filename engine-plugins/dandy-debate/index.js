@@ -63,6 +63,7 @@ const agreed = (text) => /(^|\n)\s*\**ACCORD\**\s*\.?\s*$/i.test(text.trim())
 async function speak(agent, selection, prompt, mode = 'debate') {
   gatewayState.cwd = cwdOf(agent)
   gatewayState.mode = mode
+  gatewayState.sessionKey = agent.id
   agent.model.select(selection)
   agent.followup(userMessage(prompt))
   for (let i = 0; i < 50 && agent.status !== 'running'; i++) await new Promise((r) => setTimeout(r, 100))

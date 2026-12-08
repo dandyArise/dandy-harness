@@ -77,11 +77,26 @@ async function summarize(lines, apiKey) {
 }
 
 /** Prompt minimal : résumé du début du fil + derniers messages + consigne. */
-async function compactPrompt(messages, apiKey) {
-  const turns = (messages || [])
+const WORD_BUDGET = { greet: 30, chat: 150, debate: 300, review: 500 }
+const budget = () => process.env.DANDY_WORD_BUDGET === '0' ? '' : `\n(Longueur : ${WORD_BUDGET[gatewayState.mode] ?? WORD_BUDGET.chat} mots au plus.)`
+
+/** Messages utiles du fil : ni consignes système, ni contexte injecté par le moteur. */
+function cleanTurns(messages) {
+  return (messages || [])
     .filter((m) => m.role !== 'system' && m.role !== 'developer')
     .map((m) => ({ role: m.role, text: textOf(m.content).trim() }))
-    .filter((m) => m.text)
+    .filter((m) => m.text && !/^Time sampled while preparing turn/.test(m.text))
+}
+
+/** Suite d'une session Claude reprise : seulement les messages arrivés depuis son dernier tour. */
+function deltaPrompt(turns) {
+  const parts = turns.slice(0, -1).map((m) => `### ${LABEL[m.role] || m.role.toUpperCase()}\n${clip(m.text, RECENT_MAX_CHARS)}`)
+  parts.push(`### CONSIGNE\n${turns[turns.length - 1].text}${budget()}`)
+  return parts.join('\n\n')
+}
+
+async function compactPrompt(messages, apiKey) {
+  const turns = cleanTurns(messages)
   const instruction = turns.pop()
   if (!instruction) return ''
   const recent = turns.slice(-KEEP_RECENT)
@@ -90,16 +105,16 @@ async function compactPrompt(messages, apiKey) {
   const parts = []
   if (summary) parts.push(`### RÉSUMÉ DU DÉBUT DU FIL\n${summary}`)
   for (const m of recent) parts.push(`### ${LABEL[m.role] || m.role.toUpperCase()}\n${clip(m.text, RECENT_MAX_CHARS)}`)
-  parts.push(`### CONSIGNE\n${instruction.text}`)
+  parts.push(`### CONSIGNE\n${instruction.text}${budget()}`)
   return parts.join('\n\n')
 }
 
-function run(command, args, { input, cwd, timeoutMs }) {
+function run(command, args, { input, cwd, timeoutMs, env }) {
   return new Promise((resolve) => {
     // Sous Windows, claude et codex sont des scripts .cmd : passage par le shell, arguments cités.
     const shell = process.platform === 'win32'
     const argv = shell ? args.map((a) => (a === '' ? '""' : /[\s"&|<>^()*,]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a)) : args
-    const child = spawn(command, argv, { cwd, shell, windowsHide: true })
+    const child = spawn(command, argv, { cwd, shell, windowsHide: true, env: env ?? process.env })
     let out = ''
     let err = ''
     const timer = setTimeout(() => child.kill(), timeoutMs)
@@ -111,6 +126,18 @@ function run(command, args, { input, cwd, timeoutMs }) {
   })
 }
 
+// Longueur des réponses selon le type d'intervention (levier 2). Le budget est écrit dans la
+// consigne : c'est lui qui raccourcit la réponse. Le plafond dur n'est qu'un filet de
+// sécurité, large, car le CLI renvoie une erreur (et facture quand même) s'il est atteint.
+const OUTPUT_CAP = { greet: 1000, chat: 3000, debate: 6000, review: 12000 }
+// Reprise d'une même session Claude par séance (levier 4) : désactivée par défaut. Mesuré
+// sur 4 tours enchaînés : 0,103 $ avec reprise contre 0,070 $ sans, car l'historique repris
+// grossit et le CLI réécrit le cache à chaque tour, alors que le prompt compact (résumé +
+// 3 derniers messages) reste court. DANDY_CLAUDE_RESUME=1 pour la réactiver.
+const RESUME = process.env.DANDY_CLAUDE_RESUME === '1'
+const MAX_RESUMED_CALLS = 30
+const claudeSessions = new Map() // `${séance}|${modèle}` -> { id, sent, calls }
+
 const CLAUDE_TOOLS = {
   // Salutation : modèle le plus léger, une phrase suffit.
   greet: { tools: '', model: process.env.DANDY_GREET_MODEL || 'haiku' },
@@ -119,7 +146,7 @@ const CLAUDE_TOOLS = {
   review: { tools: 'Read,Grep,Glob,Bash', allowed: 'Bash(git diff:*),Bash(git status:*),Bash(git log:*)' },
 }
 
-async function askClaude(prompt, cwd) {
+async function askClaude(prompt, cwd, resumeId) {
   const dir = mkdtempSync(join(tmpdir(), 'dandy-claude-'))
   try {
     const system = join(dir, 'system.txt')
@@ -129,7 +156,13 @@ async function askClaude(prompt, cwd) {
       '--strict-mcp-config', '--disable-slash-commands', '--setting-sources', '', '--tools', mode.tools]
     if (mode.allowed) args.push('--allowedTools', mode.allowed)
     if (mode.model) args.push('--model', mode.model)
-    const r = await run('claude', args, { input: prompt, cwd, timeoutMs: 15 * 60_000 })
+    const sessionId = resumeId ?? randomUUID()
+    args.push(resumeId ? '--resume' : '--session-id', sessionId)
+    const cap = OUTPUT_CAP[gatewayState.mode] ?? OUTPUT_CAP.chat
+    const r = await run('claude', args, {
+      input: prompt, cwd, timeoutMs: 15 * 60_000,
+      env: { ...process.env, CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(cap) },
+    })
     let data
     try { data = JSON.parse(r.out) } catch {}
     if (r.code !== 0 || !data || data.is_error) {
@@ -137,7 +170,11 @@ async function askClaude(prompt, cwd) {
     }
     const u = data.usage || {}
     const input = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0)
-    return { text: String(data.result || '').trim(), input, output: u.output_tokens || 0 }
+    return {
+      text: String(data.result || '').trim(), input, output: u.output_tokens || 0,
+      cost: Number(data.total_cost_usd) || 0, cacheRead: u.cache_read_input_tokens || 0,
+      sessionId: data.session_id || sessionId,
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -182,17 +219,30 @@ function sendJson(res, status, body) {
 async function completions(req, res, body) {
   const model = String(body.model || '')
   const apiKey = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '')
-  const prompt = await compactPrompt(body.messages, apiKey)
-  if (process.env.DANDY_DEBATE_DEBUG) writeFileSync(join(tmpdir(), 'dandy-gateway-last-prompt.txt'), prompt)
   const cwd = gatewayState.cwd
   const who = model.startsWith('codex') ? 'codex' : 'claude'
   let result
   try {
-    result = who === 'codex' ? await askCodex(prompt, cwd) : await askClaude(prompt, cwd)
+    if (who === 'codex') {
+      result = await askCodex(await compactPrompt(body.messages, apiKey), cwd)
+    } else {
+      const turns = cleanTurns(body.messages)
+      const key = `${gatewayState.sessionKey || 'default'}|${(CLAUDE_TOOLS[gatewayState.mode] ?? {}).model || 'default'}`
+      let session = RESUME ? claudeSessions.get(key) : undefined
+      // Fil compacté par le moteur, ou session trop longue : on repart d'un résumé.
+      if (session && (turns.length <= session.sent || session.calls >= MAX_RESUMED_CALLS)) session = undefined
+      const prompt = session ? deltaPrompt(turns.slice(session.sent)) : await compactPrompt(body.messages, apiKey)
+      if (process.env.DANDY_DEBATE_DEBUG) writeFileSync(join(tmpdir(), 'dandy-gateway-last-prompt.txt'), prompt)
+      result = await askClaude(prompt, cwd, session?.id)
+      // +1 : la réponse de Claude reviendra dans le fil, il l'a déjà dans sa session.
+      if (RESUME) claudeSessions.set(key, { id: result.sessionId, sent: turns.length + 1, calls: (session?.calls ?? 0) + 1 })
+    }
     const total = gatewayState.usage[who]
     total.calls += 1
     total.input += result.input
     total.output += result.output
+    total.cost = (total.cost ?? 0) + (result.cost ?? 0)
+    total.cacheRead = (total.cacheRead ?? 0) + (result.cacheRead ?? 0)
   } catch (e) {
     result = { text: `⚠️ ${e.message}`, input: 0, output: 0 }
   }
