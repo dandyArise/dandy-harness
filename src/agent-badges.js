@@ -1,8 +1,8 @@
 // Badges d'agent dans les conversations : on voit d'un coup d'œil qui parle.
-// - Réponses de l'agent principal (Dandy Harness) : fournisseur du modèle choisi (LM Studio…)
+// - Réponses de l'agent principal : « <agent> · lead », d'après le modèle qui a réellement
+//   produit chaque message (attributs data-chat-source-* posés par le moteur)
 // - Appels de sous-agents : outils subagent_claude_code (Claude) et subagent_codex (Codex)
-// Le moteur n'enregistre pas le modèle par message : le badge des réponses reflète
-// le modèle actuellement choisi dans le sélecteur de la séance.
+// Sans source (message en cours de streaming), on se rabat sur le modèle choisi dans la séance.
 (() => {
   const AGENTS = {
     lmstudio: { label: 'LM Studio', color: '#a78bfa' },
@@ -46,15 +46,20 @@
     el.style.setProperty('--dh-agent-color', agent.color);
   };
 
+  const lead = (agent) => ({ label: `${agent.label} · lead`, color: agent.color });
+
   const refresh = () => {
+    // Modèle choisi dans la séance : sert seulement pendant le streaming, avant que le
+    // message ne porte sa propre source.
     const current = document.querySelector('button[aria-haspopup="menu"] [data-provider-id]');
-    let main = current
+    const selected = current
       ? agentFor(current.getAttribute('data-provider-id'), current.getAttribute('data-model-id'))
       : null;
-    if (main) {
-      main = { label: `Dandy Harness · ${main.label}`, color: main.color };
-      document.querySelectorAll(ASSISTANT).forEach((el) => tag(el, main));
-    }
+    document.querySelectorAll(ASSISTANT).forEach((el) => {
+      const provider = el.getAttribute('data-chat-source-provider');
+      const agent = provider ? agentFor(provider, el.getAttribute('data-chat-source-model') || '') : selected;
+      if (agent) tag(el, lead(agent));
+    });
     document.querySelectorAll('[data-tool="subagent_claude_code"]').forEach((el) => tag(el, AGENTS.claude));
     document.querySelectorAll('[data-tool="subagent_codex"]').forEach((el) => tag(el, AGENTS.codex));
     // Ligne « Terminé en … » de chaque tour : qui a été appelé dans ce tour, même replié.
@@ -84,7 +89,7 @@
     document.head.append(style);
     new MutationObserver(schedule).observe(document.body, {
       childList: true, subtree: true, attributes: true,
-      attributeFilter: ['data-provider-id', 'data-model-id', 'data-tool'],
+      attributeFilter: ['data-provider-id', 'data-model-id', 'data-tool', 'data-chat-source-provider'],
     });
     refresh();
   };
