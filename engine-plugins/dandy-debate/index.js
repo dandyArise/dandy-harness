@@ -9,12 +9,15 @@
 // sa source, et l'app affiche le badge de son auteur.
 import { randomUUID } from 'node:crypto'
 import { gatewayState, startGateway } from './gateway.js'
+import { isSmallTalk } from './smalltalk.js'
 
 export const name = 'dandy-debate'
 export const inject = ['commands']
 
 const PORT = Number(process.env.DANDY_DEBATE_PORT || 18701)
 const MAX_ROUNDS = 3
+// Niveau de raisonnement du lead pour une salutation (Qwen n'offre pas « off »).
+const QUICK_EFFORT = process.env.DANDY_QUICK_EFFORT || 'low'
 const ARCHITECT = { provider: 'claude-cli', model: 'claude' }
 const DEVELOPER = { provider: 'codex-cli', model: 'codex' }
 const USAGE = 'Usage : /debat <besoin> | /debat relancer [consigne] | /debat valider | /debat stop'
@@ -56,8 +59,9 @@ function lastAssistantText(agent) {
 const agreed = (text) => /(^|\n)\s*\**ACCORD\**\s*\.?\s*$/i.test(text.trim())
 
 /** Joue un tour : sélectionne le modèle du rôle, poste la consigne, attend la fin. */
-async function speak(agent, selection, prompt) {
+async function speak(agent, selection, prompt, mode = 'debate') {
   gatewayState.cwd = cwdOf(agent)
+  gatewayState.mode = mode
   agent.model.select(selection)
   agent.followup(userMessage(prompt))
   for (let i = 0; i < 50 && agent.status !== 'running'; i++) await new Promise((r) => setTimeout(r, 100))
@@ -95,11 +99,11 @@ async function runImplementation(agent, state) {
     await speak(agent, DEVELOPER, `[Débat · Implémentation · Codex]\n${impl}`)
     if (state.stop) return
     const review = `[Débat · Revue · Architecte]\n${ARCH_RULES}\nRelis le travail du développeur dans le dossier courant (git diff) au regard de la spécification. Si tout est bon, termine par une ligne contenant uniquement : APPROUVÉ. Sinon, liste précisément les corrections à faire.`
-    const verdict = await speak(agent, ARCHITECT, review)
+    const verdict = await speak(agent, ARCHITECT, review, 'review')
     if (state.stop || /(^|\n)\s*\**APPROUV[ÉE]\**\s*$/i.test(verdict.trim())) return
     await speak(agent, DEVELOPER, '[Débat · Corrections · Codex]\nApplique les corrections demandées par l’architecte dans sa dernière revue, puis résume ce que tu as changé.')
     if (state.stop) return
-    await speak(agent, ARCHITECT, `${review}\n(Seconde et dernière revue : ensuite la main revient à l’humain.)`)
+    await speak(agent, ARCHITECT, `${review}\n(Seconde et dernière revue : ensuite la main revient à l’humain.)`, 'review')
   } finally {
     gatewayState.codexSandbox = 'read-only'
   }
@@ -149,6 +153,8 @@ function maybeGroupReply(agent) {
   if (!turn || handled.get(agent.id) === turn.message.id) return
   const text = textOf(turn.message).trim()
   if (!text || text.startsWith('/')) return
+  // Salutations, remerciements… : le lead suffit, on n'use pas les jetons de Claude.
+  if (isSmallTalk(text)) return
   const answered = turn.after.some((m) => m?.role === 'assistant')
   const claudeAlready = turn.after.some((m) => m?.role === 'assistant' && m?.source?.provider === ARCHITECT.provider)
   if (!answered || claudeAlready) return
@@ -157,7 +163,7 @@ function maybeGroupReply(agent) {
   const state = states.get(agent.id) ?? { running: false, stop: false }
   states.set(agent.id, state)
   launch(agent, state, () => speak(agent, ARCHITECT,
-    `[Groupe · Claude]\nTu es Claude, l’architecte de l’équipe, dans une discussion de groupe avec l’humain et le lead. L’humain a écrit à tout le monde : « ${text} ». Le lead a déjà répondu ci-dessus. Réponds à ton tour, directement et brièvement, sans répéter le lead.`))
+    `[Groupe · Claude]\nTu es Claude, l’architecte de l’équipe, dans une discussion de groupe avec l’humain et le lead. L’humain a écrit à tout le monde : « ${text} ». Le lead a déjà répondu ci-dessus. Réponds à ton tour, directement et brièvement, sans répéter le lead.`, 'chat'))
 }
 
 function toggleGroup(agent, arg) {
@@ -223,6 +229,17 @@ export function apply(ctx) {
     input: { hint: '[on | off]' },
     handler: (invocation) => toggleGroup(invocation.agent, invocation.rawInput.trim()),
   })
+  // Lead sur une simple salutation : raisonnement au plus bas, pour répondre vite.
+  ctx.on('agent/request', async ({ agent, step }, next) => {
+    const config = await next()
+    try {
+      if (step > 1 || states.get(agent.id)?.running) return config
+      if (config.provider === ARCHITECT.provider || config.provider === DEVELOPER.provider) return config
+      const turn = lastHumanTurn(agent)
+      if (turn && isSmallTalk(textOf(turn.message))) return { ...config, reasoningEffort: QUICK_EFFORT }
+    } catch {}
+    return config
+  }, { global: true })
   ctx.on('agent/status', ({ agent, status }) => {
     if (status !== 'idle') return
     // Laisse le moteur finir d'écrire le tour avant de lire la séance.

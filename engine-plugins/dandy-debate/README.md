@@ -28,6 +28,21 @@ Claude et Codex passent par une passerelle locale compatible OpenAI (`gateway.js
 Codex tourne en `read-only`, sauf pendant `/debat valider` où il passe en `workspace-write`.
 Le modèle Codex se règle avec `DANDY_CODEX_MODEL` (défaut `gpt-6.1-terra`).
 
+## Économie de jetons
+
+LM Studio n'a pas de limite, Claude et Codex en ont. La passerelle n'envoie donc à Claude et
+à Codex que le strict minimum :
+
+- aucune consigne système du moteur (date, dossier, liste d'outils…) ;
+- la consigne, les 3 derniers messages, et un résumé du reste du fil rédigé par Qwen ;
+- `claude -p` avec un prompt système court, sans MCP, sans skills et sans outils
+  (lecture du code seulement pendant un débat, `git diff` pendant une revue).
+
+Mesuré : environ 42 500 jetons d'entrée par réponse de Claude avant, environ 1 500 après.
+En mode groupe, Claude n'est pas appelé pour une salutation, et le lead répond à une
+salutation avec un raisonnement réduit (`DANDY_QUICK_EFFORT`, `low` par défaut).
+Le compteur « Claude · Codex » à droite des boutons totalise les jetons depuis le lancement.
+
 ## Installation dans le profil `data/profiles/web`
 
 1. Lien vers le plugin :

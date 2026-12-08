@@ -18,6 +18,8 @@
       background: color-mix(in srgb, #e8875b 14%, transparent);
     }
     .dh-debate-bar .dh-hint { font: 12px system-ui, sans-serif; opacity: .55; }
+    .dh-debate-bar .dh-usage { margin-left: auto; font: 11px system-ui, sans-serif; opacity: .6; }
+    .dh-usage b { font-weight: 600; }
     .dh-spec-actions { display: flex; gap: 6px; margin: 8px 0 4px; }
     .dh-spec-actions button.dh-primary { color: #34d399; border-color: #34d399; }
     [data-dh-internal] > * { display: none !important; }
@@ -90,7 +92,10 @@
       stop.className = 'dh-stop';
       const hint = document.createElement('span');
       hint.className = 'dh-hint';
-      bar.append(debate, all, stop, hint);
+      const usage = document.createElement('span');
+      usage.className = 'dh-usage';
+      usage.title = 'Jetons consommés depuis le lancement de l’app (entrée + sortie)';
+      bar.append(debate, all, stop, hint, usage);
       host.insertBefore(bar, card);
     }
     bar.querySelector('.dh-all')?.setAttribute('aria-pressed', String(sessionStorage.getItem(groupKey()) === '1'));
@@ -129,7 +134,23 @@
     ensureBar();
   };
 
+  // Jetons consommés par Claude et Codex (compteur de la passerelle dandy-debate).
+  const fmt = (n) => (n >= 1000 ? `${(n / 1000).toFixed(1)}K` : String(n));
+  const pollUsage = async () => {
+    const el = document.querySelector('.dh-debate-bar .dh-usage');
+    if (!el) return;
+    try {
+      const u = await (await fetch('http://127.0.0.1:18701/usage', { cache: 'no-store' })).json();
+      const part = (name, color, x) => `<b style="color:${color}">${name}</b> ${fmt(x.input + x.output)}`;
+      el.innerHTML = `${part('Claude', '#e8875b', u.claude)} · ${part('Codex', '#34d399', u.codex)}`;
+    } catch {
+      el.textContent = '';
+    }
+  };
+
   const start = () => {
+    setInterval(pollUsage, 5000);
+    setTimeout(pollUsage, 1500);
     const style = document.createElement('style');
     style.textContent = css;
     document.head.appendChild(style);
