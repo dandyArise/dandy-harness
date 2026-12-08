@@ -201,8 +201,6 @@ function maybeGroupReply(agent) {
   if (!turn || handled.get(agent.id) === turn.message.id) return
   const text = textOf(turn.message).trim()
   if (!text || text.startsWith('/')) return
-  // Salutations, remerciements… : le lead suffit, on n'use pas les jetons de Claude.
-  if (isSmallTalk(text)) return
   const answered = turn.after.some((m) => m?.role === 'assistant')
   const claudeAlready = turn.after.some((m) => m?.role === 'assistant' && m?.source?.provider === ARCHITECT.provider)
   if (!answered || claudeAlready) return
@@ -212,6 +210,14 @@ function maybeGroupReply(agent) {
   states.set(agent.id, state)
   const lead = agent.model.current?.()
   if (!lead) return
+  // Salutation, remerciement… : Claude répond aussi, mais en une phrase (≈1,5K jetons),
+  // sans lancer d'échange argumenté.
+  if (isSmallTalk(text)) {
+    launch(agent, state, () => speak(agent, ARCHITECT,
+      `[Groupe · Claude]
+Tu es Claude, l’architecte de l’équipe. L’humain a écrit : « ${text} ». Le lead a déjà répondu. Réponds à ton tour en une seule phrase courte, sans répéter le lead.`, 'chat'))
+    return
+  }
   launch(agent, state, () => runGroup(agent, state, { provider: lead.provider, model: lead.model }, text))
 }
 
