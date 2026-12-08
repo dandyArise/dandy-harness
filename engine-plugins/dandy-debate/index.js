@@ -215,7 +215,7 @@ function maybeGroupReply(agent) {
   if (isSmallTalk(text)) {
     launch(agent, state, () => speak(agent, ARCHITECT,
       `[Groupe · Claude]
-Tu es Claude, l’architecte de l’équipe. L’humain a écrit : « ${text} ». Le lead a déjà répondu. Réponds à ton tour en une seule phrase courte, sans répéter le lead.`, 'chat'))
+Tu es Claude, l’architecte de l’équipe. L’humain a écrit : « ${text} ». Le lead a déjà répondu. Réponds à ton tour en une seule phrase courte, sans répéter le lead.`, 'greet'))
     return
   }
   launch(agent, state, () => runGroup(agent, state, { provider: lead.provider, model: lead.model }, text))

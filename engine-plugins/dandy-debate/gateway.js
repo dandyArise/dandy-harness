@@ -112,6 +112,8 @@ function run(command, args, { input, cwd, timeoutMs }) {
 }
 
 const CLAUDE_TOOLS = {
+  // Salutation : modèle le plus léger, une phrase suffit.
+  greet: { tools: '', model: process.env.DANDY_GREET_MODEL || 'haiku' },
   chat: { tools: '' },
   debate: { tools: 'Read,Grep,Glob' },
   review: { tools: 'Read,Grep,Glob,Bash', allowed: 'Bash(git diff:*),Bash(git status:*),Bash(git log:*)' },
@@ -126,6 +128,7 @@ async function askClaude(prompt, cwd) {
     const args = ['-p', '--output-format', 'json', '--system-prompt-file', system,
       '--strict-mcp-config', '--disable-slash-commands', '--setting-sources', '', '--tools', mode.tools]
     if (mode.allowed) args.push('--allowedTools', mode.allowed)
+    if (mode.model) args.push('--model', mode.model)
     const r = await run('claude', args, { input: prompt, cwd, timeoutMs: 15 * 60_000 })
     let data
     try { data = JSON.parse(r.out) } catch {}
