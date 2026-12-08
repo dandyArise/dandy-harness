@@ -19,8 +19,6 @@ export const inject = ['commands']
 
 const PORT = Number(process.env.DANDY_DEBATE_PORT || 18701)
 const MAX_ROUNDS = 3
-// Niveau de raisonnement du lead pour une salutation (Qwen n'offre pas « off »).
-const QUICK_EFFORT = process.env.DANDY_QUICK_EFFORT || 'low'
 const ARCHITECT = { provider: 'claude-cli', model: 'claude' }
 const DEVELOPER = { provider: 'codex-cli', model: 'codex' }
 const USAGE = 'Usage : /debat <besoin> | /debat relancer [consigne] | /debat valider | /debat stop'
@@ -281,17 +279,6 @@ export function apply(ctx) {
     input: { hint: '[on | off]' },
     handler: (invocation) => toggleGroup(invocation.agent, invocation.rawInput.trim()),
   })
-  // Lead sur une simple salutation : raisonnement au plus bas, pour répondre vite.
-  ctx.on('agent/request', async ({ agent, step }, next) => {
-    const config = await next()
-    try {
-      if (step > 1 || states.get(agent.id)?.running) return config
-      if (config.provider === ARCHITECT.provider || config.provider === DEVELOPER.provider) return config
-      const turn = lastHumanTurn(agent)
-      if (turn && isSmallTalk(textOf(turn.message))) return { ...config, reasoningEffort: QUICK_EFFORT }
-    } catch {}
-    return config
-  }, { global: true })
   ctx.on('agent/status', ({ agent, status }) => {
     if (status !== 'idle') return
     // Laisse le moteur finir d'écrire le tour avant de lire la séance.

@@ -21,7 +21,9 @@
     .dh-debate-bar .dh-usage { margin-left: auto; font: 11px system-ui, sans-serif; opacity: .6; }
     .dh-usage b { font-weight: 600; }
     .dh-retry {
-      margin-left: 8px; font: 600 14px/22px system-ui, sans-serif; padding: 0 9px; border-radius: 999px;
+      display: inline-flex; align-items: center; justify-content: center; vertical-align: middle;
+      margin: 0 8px 0 6px; width: 22px; height: 22px; padding: 0; border-radius: 999px;
+      font: 600 13px/1 system-ui, sans-serif;
       border: 1px solid color-mix(in srgb, currentColor 30%, transparent); background: transparent;
       color: inherit; cursor: pointer; opacity: .8;
     }
@@ -159,7 +161,10 @@
         if (text) submit(text);
       }, { title: 'Relancer : renvoie ton message de ce tour' });
       retry.className = 'dh-retry';
-      row.appendChild(retry);
+      // Juste après « Ce tour a échoué », sur la même ligne.
+      const title = [...row.querySelectorAll('span')].find((e) => /^(Ce tour a échoué|Turn failed)$/.test(e.textContent.trim()));
+      if (title) title.after(retry);
+      else row.appendChild(retry);
     });
   };
 
