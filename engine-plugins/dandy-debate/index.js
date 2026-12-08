@@ -167,18 +167,21 @@ function lastHumanTurn(agent) {
 // adverse sous sa meilleure forme avant d'objecter, on concède ce qui est juste, et l'on
 // conclut toujours par une décision explicite (ou un arbitrage demandé à l'humain).
 // Claude parle au plus deux fois ; le lead (local, sans limite) fait le reste.
+// Cadre posé d'emblée : l'équipe sait ce qu'elle accepte et refuse, sans le renégocier à
+// chaque relance (objection soulevée par l'architecte lors d'un test).
+const GROUP_FRAME = 'Si la question est ambiguë ou sensible, commence par une ligne « Cadre : … » qui dit comment vous la traitez (par exemple fiction, jeu, analyse ou débat d’idées) et ce qui est hors limites (par exemple un plan visant des personnes réelles).'
 const GROUP_ARGUE = 'Argumente : pour chaque point, une affirmation, la raison, et un exemple ou une preuve concrète. Sois bref (8 lignes au plus). N’appelle aucun outil.'
 async function runGroup(agent, state, lead, question) {
   const topic = `Question de l’humain : « ${question} ».`
   // 1. Claude : reformulation fidèle, accords, objection principale, alternative.
   const objection = await speak(agent, ARCHITECT,
-    `[Groupe · Claude · objections]\nTu es Claude, l’architecte, dans une discussion d’équipe avec l’humain et le lead. ${topic} Le lead a donné sa position ci-dessus.\nRésume d’abord sa position en une phrase, sous sa forme la plus solide. Dis sur quoi tu es d’accord. Puis donne ton objection principale (ou ce qui manque) et ton alternative. ${GROUP_ARGUE}\nSi tu es d’accord sans réserve, termine par une ligne contenant uniquement : ACCORD`, 'chat')
+    `[Groupe · Claude · objections]\nTu es Claude, l’architecte, dans une discussion d’équipe avec l’humain et le lead. ${topic} Le lead a donné sa position ci-dessus.\nRésume d’abord sa position en une phrase, sous sa forme la plus solide. Dis sur quoi tu es d’accord. Puis donne ton objection principale (ou ce qui manque) et ton alternative. Si le lead n’a pas posé de cadre alors que la question est ambiguë ou sensible, propose-le. ${GROUP_ARGUE}\nSi tu es d’accord sans réserve, termine par une ligne contenant uniquement : ACCORD`, 'chat')
   if (state.stop) return
   let consensus = agreed(objection)
   if (!consensus) {
     // 2. Lead : concède ce qui est juste, défend le reste, position révisée.
     const reply = await speak(agent, lead,
-      `[Groupe · Lead · réponse]\n${topic} Réponds aux objections de l’architecte : concède explicitement ce qui est juste, défends le reste avec des arguments, puis donne ta position révisée. ${GROUP_ARGUE}\nSi vous êtes maintenant d’accord, termine par une ligne contenant uniquement : ACCORD`)
+      `[Groupe · Lead · réponse]\n${topic} Réponds aux objections de l’architecte : concède explicitement ce qui est juste, défends le reste avec des arguments, puis donne ta position révisée. ${GROUP_FRAME} ${GROUP_ARGUE}\nSi vous êtes maintenant d’accord, termine par une ligne contenant uniquement : ACCORD`)
     if (state.stop) return
     // 3. Claude, dernier mot (sauté si le lead se range à son avis : jetons économisés).
     if (agreed(reply)) consensus = true
@@ -191,7 +194,7 @@ async function runGroup(agent, state, lead, question) {
   }
   // 4. Lead : conclusion et décision (le lead est local, la synthèse ne coûte rien).
   await speak(agent, lead,
-    `[Groupe · Lead · conclusion]\n${topic} Conclus la discussion, sans rien ajouter de nouveau, avec exactement ces rubriques :\n**Décision** : ${consensus ? 'la position commune, en une phrase.' : 'ta recommandation, en une phrase, en signalant que l’humain doit trancher.'}\n**Pourquoi** : les 2 ou 3 arguments décisifs.\n**Points de désaccord** : ce qui reste ouvert, ou « aucun ».\n**Prochaine étape** : une action concrète.`)
+    `[Groupe · Lead · conclusion]\n${topic} Conclus la discussion, sans rien ajouter de nouveau, avec exactement ces rubriques :\n**Décision** : ${consensus ? 'la position commune, en une phrase.' : 'ta recommandation, en une phrase, en signalant que l’humain doit trancher.'}\n**Pourquoi** : les 2 ou 3 arguments décisifs.\n**Points de désaccord** : ce qui reste ouvert, ou « aucun ».\n**Cadre** : le cadre retenu et ses limites, ou « sans objet ».\n**Prochaine étape** : une action concrète ; si la question reste ambiguë, repose-la à l’humain avec 2 ou 3 cadres au choix.`)
 }
 
 function maybeGroupReply(agent) {
