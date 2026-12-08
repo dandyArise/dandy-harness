@@ -89,3 +89,42 @@ Le compteur « Claude · Codex » à droite des boutons totalise les jetons depu
    ```
 
 4. Relancer Dandy Harness. `GET http://127.0.0.1:18701/v1/models` doit lister `claude` et `codex`.
+
+## Mode Discussion (profil, recommandé par défaut)
+
+En discussion, le lead n'a besoin ni d'AGENTS.md, ni des skills, ni des outils : avec eux,
+un simple « hello » coûtait 12 000 à 15 000 jetons ; sans, environ 2 000. Dans
+`cordis.patch.yml`, mettre `default: discussion` et `selectedDefault: discussion` sous
+`agent-preset-registry`, puis ajouter :
+
+```yaml
+- insert:
+    - id: preset-discussion
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: discussion
+        name: Mode Discussion
+        description: Discussion d'équipe légère (sans AGENTS.md, skills ni outils).
+        order: 0.5
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: >-
+                Tu es le lead d'une petite équipe (toi, Claude l'architecte, Codex le
+                développeur, et l'humain qui décide). Réponds en français, directement
+                et brièvement. Tu n'as pas d'outils dans ce mode : raisonne et argumente.
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+```
+
+Pour coder, choisir Mode standard ou Mode Claudex dans le sélecteur de mode.
