@@ -114,6 +114,8 @@
 
   const refresh = () => {
     let afterSpec = false;
+    let afterGroup = false;
+    const closings = [];
     document.querySelectorAll('[data-chat-flow-kind]').forEach((node) => {
       const kind = node.getAttribute('data-chat-flow-kind');
       if (kind === 'user') {
@@ -124,8 +126,12 @@
           if (node.getAttribute('data-dh-internal') !== label) node.setAttribute('data-dh-internal', label);
         }
         afterSpec = !!m && /Spécification/.test(m[2]);
+        afterGroup = !!m && m[1] === 'Groupe';
         return;
       }
+      // Clôture d'une discussion de groupe (rubrique « Décision ») : suite ou conclusion.
+      if (afterGroup && kind === 'assistant-step' && node.getAttribute('data-chat-group-part') === 'response'
+        && /Décision/.test(node.textContent || '')) closings.push(node);
       if (!afterSpec || kind !== 'assistant-step' || node.getAttribute('data-chat-group-part') !== 'response') return;
       afterSpec = false;
       if (node.querySelector('.dh-spec-actions')) return;
@@ -139,6 +145,22 @@
       actions.append(ok, again);
       node.appendChild(actions);
     });
+    // Clôture d'une discussion de groupe (rubrique « Décision ») : seule la dernière porte
+    // les boutons de suite ou de conclusion.
+    const last = closings[closings.length - 1];
+    document.querySelectorAll('.dh-group-actions').forEach((el) => { if (el.parentElement !== last) el.remove(); });
+    if (last && !last.querySelector('.dh-group-actions')) {
+      const actions = document.createElement('div');
+      actions.className = 'dh-spec-actions dh-group-actions';
+      actions.append(
+        button('Continuer', () => submit('/groupe continuer'), { title: 'Un tour de discussion de plus' }),
+        button('Prompt de dev (Claude)', () => submit('/groupe clore claude dev'), { title: 'Claude rédige le prompt de développement pour Codex' }),
+        button('Avis final (Claude)', () => submit('/groupe clore claude avis'), { title: 'Claude donne l’avis final' }),
+        button('Prompt de dev (Codex)', () => submit('/groupe clore codex dev'), { title: 'Codex rédige le prompt de dev (selon son quota)' }),
+        button('Avis final (Codex)', () => submit('/groupe clore codex avis'), { title: 'Codex donne l’avis final (selon son quota)' }),
+      );
+      last.appendChild(actions);
+    }
     addRetryArrows();
     ensureBar();
   };

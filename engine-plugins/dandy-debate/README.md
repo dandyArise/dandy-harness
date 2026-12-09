@@ -6,7 +6,7 @@ Le PO (le modèle choisi dans la séance, par exemple Qwen via LM Studio) et l'a
 Dans l'app, tout se fait sans taper de commande (script `src/debate-ui.js`) :
 
 - **Débattre**, au-dessus du champ de saisie, lance un débat sur le texte saisi.
-- **Tous** (actif par défaut) : le modèle de la séance répond, Claude objecte, le modèle de la séance conclut par une décision. Aucun rôle n'est imposé : tu les attribues dans ton message si tu veux. Les réponses restent courtes (quelques phrases).
+- **Tous** (actif par défaut) : le modèle de la séance répond, Claude objecte, le modèle de la séance conclut par une décision. Aucun rôle n'est imposé : tu les attribues dans ton message si tu veux. Les réponses restent courtes (quelques phrases). Le dernier agent à parler clôt la discussion ; sous la clôture, des boutons permettent de continuer, ou de faire conclure par Claude ou Codex (prompt de dev ou avis final). En commande : `/groupe continuer`, `/groupe clore claude|codex dev|avis`.
   Sans l'interrupteur, Claude répond quand tu t'adresses à tous (« à tous », « @claude »).
 - **Stop** arrête un débat en cours.
 - Sous la spec du PO, **Valider la spec** et **Relancer le débat**.

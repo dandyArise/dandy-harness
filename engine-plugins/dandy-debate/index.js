@@ -172,30 +172,52 @@ const GROUP_FRAME = 'Si la question est ambiguë ou sensible, commence par une l
 // Pas de rôles imposés en discussion : c'est l'humain qui les attribue s'il le souhaite.
 const GROUP_ROLES = 'Aucun rôle n’est imposé : si l’humain t’en a attribué un dans la discussion, tiens-le.'
 const GROUP_ARGUE = 'Sois bref : quelques phrases, avec une raison concrète par point ; développe seulement si c’est vraiment utile. N’appelle aucun outil.'
+// Clôture écrite par le dernier agent qui parle : pas de tour de conclusion en plus.
+const CLOSE = 'Clos la discussion toi-même, en quelques lignes : **Décision** (la position commune, ou ta recommandation en signalant que l’humain doit trancher), **Pourquoi** (une ou deux phrases), **Reste ouvert** (seulement s’il reste un désaccord), **Prochaine étape** (une action concrète).'
 async function runGroup(agent, state, lead, question) {
   const topic = `Question de l’humain : « ${question} ».`
   // 1. Claude : reformulation fidèle, accords, objection principale, alternative.
+  //    D'accord sans réserve : il clôt lui-même.
   const objection = await speak(agent, ARCHITECT,
-    `[Groupe · Claude · objections]\nTu es Claude, dans une discussion avec l’humain et LM Studio. ${GROUP_ROLES} ${topic} LM Studio a donné sa position ci-dessus.\nRésume-la en une phrase, sous sa forme la plus solide, dis sur quoi tu es d’accord, puis ton objection principale (ou ce qui manque) et ton alternative. Si la question est ambiguë ou sensible et qu’aucun cadre n’est posé, propose-le. ${GROUP_ARGUE}\nSi tu es d’accord sans réserve, termine par une ligne contenant uniquement : ACCORD`, 'chat')
-  if (state.stop) return
-  let consensus = agreed(objection)
-  if (!consensus) {
-    // 2. Lead : concède ce qui est juste, défend le reste, position révisée.
-    const reply = await speak(agent, lead,
-      `[Groupe · LM Studio · réponse]\n${topic} ${GROUP_ROLES} Réponds aux objections de Claude : concède ce qui est juste, défends le reste, puis donne ta position révisée. ${GROUP_FRAME} ${GROUP_ARGUE}\nSi vous êtes maintenant d’accord, termine par une ligne contenant uniquement : ACCORD`)
-    if (state.stop) return
-    // 3. Claude, dernier mot (sauté si le lead se range à son avis : jetons économisés).
-    if (agreed(reply)) consensus = true
-    else {
-      const last = await speak(agent, ARCHITECT,
-        `[Groupe · Claude · dernier mot]\n${topic} Dernière intervention, 2 ou 3 phrases : dis si la position révisée de LM Studio te convient, et sinon le seul désaccord qui reste et pourquoi. Termine par ACCORD si tu es d’accord.`, 'chat')
-      consensus = agreed(last)
-    }
-    if (state.stop) return
+    `[Groupe · Claude · objections]\nTu es Claude, dans une discussion avec l’humain et LM Studio. ${GROUP_ROLES} ${topic} LM Studio a donné sa position ci-dessus.\nRésume-la en une phrase, sous sa forme la plus solide, dis sur quoi tu es d’accord, puis ton objection principale (ou ce qui manque) et ton alternative. Si la question est ambiguë ou sensible et qu’aucun cadre n’est posé, propose-le. ${GROUP_ARGUE}\nSi tu es d’accord sans réserve, ne fais pas d’objection : ${CLOSE} Termine alors par une ligne contenant uniquement : ACCORD`, 'chat')
+  if (state.stop || agreed(objection)) return
+  // 2. LM Studio : concède, défend, position révisée ; s'il se range, il clôt.
+  const reply = await speak(agent, lead,
+    `[Groupe · LM Studio · réponse]\n${topic} ${GROUP_ROLES} Réponds aux objections de Claude : concède ce qui est juste, défends le reste, puis donne ta position révisée. ${GROUP_FRAME} ${GROUP_ARGUE}\nSi vous êtes maintenant d’accord : ${CLOSE} Termine alors par une ligne contenant uniquement : ACCORD`)
+  if (state.stop || agreed(reply)) return
+  // 3. Claude a le dernier mot et clôt.
+  await speak(agent, ARCHITECT,
+    `[Groupe · Claude · clôture]\n${topic} Dernière intervention de la discussion. ${CLOSE} Termine par ACCORD si la position révisée de LM Studio te convient.`, 'chat')
+}
+
+// Après la clôture : l'humain poursuit, ou fait conclure par Claude ou Codex
+// (prompt de développement pour Codex, ou avis final).
+const FINISH = {
+  dev: 'Rédige, à partir de la discussion ci-dessus, le prompt de développement à donner à Codex : objectif, contexte utile, changements attendus, critères d’acceptation, hors périmètre. Prompt seul, prêt à copier.',
+  avis: 'Donne l’avis final sur la discussion ci-dessus : la décision recommandée, les arguments décisifs, les risques, et ce que l’humain doit trancher. Quelques lignes.',
+}
+function groupFollowUp(agent, args) {
+  const [action, who = 'claude', kind = 'avis'] = args.map((a) => a.toLowerCase())
+  const state = states.get(agent.id) ?? { running: false, stop: false }
+  states.set(agent.id, state)
+  if (state.running) return { kind: 'error', text: 'Une intervention est déjà en cours.' }
+  const lead = agent.model.current?.()
+  if (action === 'continuer') {
+    if (!lead) return { kind: 'error', text: 'Choisis d’abord un modèle dans le sélecteur.' }
+    launch(agent, state, async () => {
+      await speak(agent, lead, `[Groupe · LM Studio · suite]\nL’humain veut poursuivre la discussion. Reprends là où elle s’est arrêtée : ce qui reste ouvert, et ta position. ${GROUP_ROLES} ${GROUP_ARGUE}`)
+      if (!state.stop) await runGroup(agent, state, { provider: lead.provider, model: lead.model }, 'poursuivre la discussion ci-dessus')
+    })
+    return { kind: 'success', text: 'Discussion relancée pour un tour.' }
   }
-  // 4. Lead : conclusion et décision (le lead est local, la synthèse ne coûte rien).
-  await speak(agent, lead,
-    `[Groupe · LM Studio · conclusion]\n${topic} Conclus en quelques lignes, sans rien ajouter de nouveau :\n**Décision** : ${consensus ? 'la position commune, en une phrase.' : 'ta recommandation, en une phrase, en signalant que l’humain doit trancher.'}\n**Pourquoi** : les arguments décisifs, en une ou deux phrases.\n**Reste ouvert** : seulement s’il reste un désaccord ou un cadre à rappeler.\n**Prochaine étape** : une action concrète ; si la question reste ambiguë, repose-la à l’humain avec 2 ou 3 cadres au choix.`)
+  if (action === 'clore') {
+    const target = who === 'codex' ? DEVELOPER : ARCHITECT
+    const name = who === 'codex' ? 'Codex' : 'Claude'
+    const task = FINISH[kind] ?? FINISH.avis
+    launch(agent, state, () => speak(agent, target, `[Groupe · ${name} · ${kind === 'dev' ? 'prompt de dev' : 'avis final'}]\n${task}`, 'chat'))
+    return { kind: 'success', text: `${name} clôt la discussion (${kind === 'dev' ? 'prompt de dev' : 'avis final'}).` }
+  }
+  return undefined
 }
 
 function maybeGroupReply(agent) {
@@ -225,6 +247,8 @@ Tu es Claude. L’humain a écrit : « ${text} ». LM Studio a déjà répondu. 
 }
 
 function toggleGroup(agent, arg) {
+  const followUp = groupFollowUp(agent, arg.split(/\s+/).filter(Boolean))
+  if (followUp) return followUp
   const wanted = /^(on|oui|1)$/i.test(arg) ? true : /^(off|non|0)$/i.test(arg) ? false : !gatewayState.groupOn
   gatewayState.groupOn = wanted
   saveGroup()
@@ -285,7 +309,7 @@ export function apply(ctx) {
     definitionId: 'dandy-group',
     name: 'groupe',
     description: 'Discussion de groupe : Claude répond après le modèle de la séance à chaque message',
-    input: { hint: '[on | off]' },
+    input: { hint: '[on | off | continuer | clore claude|codex dev|avis]' },
     handler: (invocation) => toggleGroup(invocation.agent, invocation.rawInput.trim()),
   })
   ctx.on('agent/status', ({ agent, status }) => {
