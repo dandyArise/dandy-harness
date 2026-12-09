@@ -148,35 +148,45 @@ const CLAUDE_TOOLS = {
   review: { tools: 'Read,Grep,Glob,Bash', allowed: 'Bash(git diff:*),Bash(git status:*),Bash(git log:*)' },
 }
 
+/** Arguments du CLI claude : appel minimal, outils et modèle selon le type d'intervention. */
+function claudeArgs(systemFile, sessionId, resume) {
+  const mode = CLAUDE_TOOLS[gatewayState.mode] ?? CLAUDE_TOOLS.chat
+  const args = ['-p', '--output-format', 'json', '--system-prompt-file', systemFile,
+    '--strict-mcp-config', '--disable-slash-commands', '--setting-sources', '', '--tools', mode.tools]
+  if (mode.allowed) args.push('--allowedTools', mode.allowed)
+  if (mode.model) args.push('--model', mode.model)
+  args.push(resume ? '--resume' : '--session-id', sessionId)
+  return args
+}
+
+/** Résultat JSON de claude -p : texte, jetons (cache compris), coût et session. */
+function parseClaudeResult(r, sessionId) {
+  let data
+  try { data = JSON.parse(r.out) } catch {}
+  if (r.code !== 0 || !data || data.is_error) {
+    throw new Error(`claude -p a échoué (${r.code}) : ${String(data?.result || r.err || r.out).slice(-800)}`)
+  }
+  const u = data.usage || {}
+  const input = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0)
+  return {
+    text: String(data.result || '').trim(), input, output: u.output_tokens || 0,
+    cost: Number(data.total_cost_usd) || 0, cacheRead: u.cache_read_input_tokens || 0,
+    sessionId: data.session_id || sessionId,
+  }
+}
+
 async function askClaude(prompt, cwd, resumeId) {
   const dir = mkdtempSync(join(tmpdir(), 'dandy-claude-'))
   try {
     const system = join(dir, 'system.txt')
     writeFileSync(system, CLAUDE_SYSTEM)
-    const mode = CLAUDE_TOOLS[gatewayState.mode] ?? CLAUDE_TOOLS.chat
-    const args = ['-p', '--output-format', 'json', '--system-prompt-file', system,
-      '--strict-mcp-config', '--disable-slash-commands', '--setting-sources', '', '--tools', mode.tools]
-    if (mode.allowed) args.push('--allowedTools', mode.allowed)
-    if (mode.model) args.push('--model', mode.model)
     const sessionId = resumeId ?? randomUUID()
-    args.push(resumeId ? '--resume' : '--session-id', sessionId)
     const cap = OUTPUT_CAP[gatewayState.mode] ?? OUTPUT_CAP.chat
-    const r = await run('claude', args, {
+    const r = await run('claude', claudeArgs(system, sessionId, Boolean(resumeId)), {
       input: prompt, cwd, timeoutMs: 15 * 60_000,
       env: { ...process.env, CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(cap) },
     })
-    let data
-    try { data = JSON.parse(r.out) } catch {}
-    if (r.code !== 0 || !data || data.is_error) {
-      throw new Error(`claude -p a échoué (${r.code}) : ${String(data?.result || r.err || r.out).slice(-800)}`)
-    }
-    const u = data.usage || {}
-    const input = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0)
-    return {
-      text: String(data.result || '').trim(), input, output: u.output_tokens || 0,
-      cost: Number(data.total_cost_usd) || 0, cacheRead: u.cache_read_input_tokens || 0,
-      sessionId: data.session_id || sessionId,
-    }
+    return parseClaudeResult(r, sessionId)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -218,48 +228,43 @@ function sendJson(res, status, body) {
   res.end(JSON.stringify(body))
 }
 
-async function completions(req, res, body) {
-  const model = String(body.model || '')
-  const apiKey = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '')
-  const cwd = gatewayState.cwd
-  const who = model.startsWith('codex') ? 'codex' : 'claude'
-  let result
-  try {
-    if (who === 'codex') {
-      result = await askCodex(await compactPrompt(body.messages, apiKey), cwd)
-    } else {
-      const turns = cleanTurns(body.messages)
-      const key = `${gatewayState.sessionKey || 'default'}|${(CLAUDE_TOOLS[gatewayState.mode] ?? {}).model || 'default'}`
-      let session = RESUME ? claudeSessions.get(key) : undefined
-      // Fil compacté par le moteur, ou session trop longue : on repart d'un résumé.
-      if (session && (turns.length <= session.sent || session.calls >= MAX_RESUMED_CALLS)) session = undefined
-      // Salutation : la consigne cite déjà le message humain ; sans historique, Claude ne
-      // ressort pas un vieux sujet du fil (« reprendre la discussion sur… ») pour un « hello ».
-      const prompt = gatewayState.mode === 'greet'
-        ? `${turns[turns.length - 1]?.text ?? ''}${budget()}`
-        : session ? deltaPrompt(turns.slice(session.sent)) : await compactPrompt(body.messages, apiKey)
-      if (process.env.DANDY_DEBATE_DEBUG) writeFileSync(join(tmpdir(), 'dandy-gateway-last-prompt.txt'), prompt)
-      result = await askClaude(prompt, cwd, session?.id)
-      // +1 : la réponse de Claude reviendra dans le fil, il l'a déjà dans sa session.
-      if (RESUME) claudeSessions.set(key, { id: result.sessionId, sent: turns.length + 1, calls: (session?.calls ?? 0) + 1 })
-    }
-    const total = gatewayState.usage[who]
-    total.calls += 1
-    total.input += result.input
-    total.output += result.output
-    total.cost = (total.cost ?? 0) + (result.cost ?? 0)
-    total.cacheRead = (total.cacheRead ?? 0) + (result.cacheRead ?? 0)
-  } catch (e) {
-    result = { text: `⚠️ ${e.message}`, input: 0, output: 0 }
-  }
-  const text = result.text
+/** Tour de Claude : prompt compact (ou suite de session reprise), puis appel du CLI. */
+async function claudeTurn(messages, apiKey, cwd) {
+  const turns = cleanTurns(messages)
+  const key = `${gatewayState.sessionKey || 'default'}|${(CLAUDE_TOOLS[gatewayState.mode] ?? {}).model || 'default'}`
+  let session = RESUME ? claudeSessions.get(key) : undefined
+  // Fil compacté par le moteur, ou session trop longue : on repart d'un résumé.
+  if (session && (turns.length <= session.sent || session.calls >= MAX_RESUMED_CALLS)) session = undefined
+  // Salutation : la consigne cite déjà le message humain ; sans historique, Claude ne
+  // ressort pas un vieux sujet du fil (« reprendre la discussion sur… ») pour un « hello ».
+  const prompt = gatewayState.mode === 'greet'
+    ? `${turns[turns.length - 1]?.text ?? ''}${budget()}`
+    : session ? deltaPrompt(turns.slice(session.sent)) : await compactPrompt(messages, apiKey)
+  if (process.env.DANDY_DEBATE_DEBUG) writeFileSync(join(tmpdir(), 'dandy-gateway-last-prompt.txt'), prompt)
+  const result = await askClaude(prompt, cwd, session?.id)
+  // +1 : la réponse de Claude reviendra dans le fil, il l'a déjà dans sa session.
+  if (RESUME) claudeSessions.set(key, { id: result.sessionId, sent: turns.length + 1, calls: (session?.calls ?? 0) + 1 })
+  return result
+}
+
+function addUsage(who, result) {
+  const total = gatewayState.usage[who]
+  total.calls += 1
+  total.input += result.input
+  total.output += result.output
+  total.cost = (total.cost ?? 0) + (result.cost ?? 0)
+  total.cacheRead = (total.cacheRead ?? 0) + (result.cacheRead ?? 0)
+}
+
+/** Réponse au format OpenAI : objet complet, ou flux SSE en un seul morceau. */
+function sendCompletion(res, body, model, result) {
   const id = `chatcmpl-${randomUUID()}`
   const created = Math.floor(Date.now() / 1000)
   const usage = { prompt_tokens: result.input, completion_tokens: result.output, total_tokens: result.input + result.output }
   if (!body.stream) {
     return sendJson(res, 200, {
       id, object: 'chat.completion', created, model,
-      choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: 'stop' }], usage,
+      choices: [{ index: 0, message: { role: 'assistant', content: result.text }, finish_reason: 'stop' }], usage,
     })
   }
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' })
@@ -267,10 +272,27 @@ async function completions(req, res, body) {
     id, object: 'chat.completion.chunk', created, model,
     choices: [{ index: 0, delta, finish_reason: finish }], ...extra,
   })}\n\n`)
-  chunk({ role: 'assistant', content: text }, null)
+  chunk({ role: 'assistant', content: result.text }, null)
   chunk({}, 'stop', { usage })
   res.write('data: [DONE]\n\n')
   res.end()
+}
+
+async function completions(req, res, body) {
+  const model = String(body.model || '')
+  const apiKey = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '')
+  const cwd = gatewayState.cwd
+  const who = model.startsWith('codex') ? 'codex' : 'claude'
+  let result
+  try {
+    result = who === 'codex'
+      ? await askCodex(await compactPrompt(body.messages, apiKey), cwd)
+      : await claudeTurn(body.messages, apiKey, cwd)
+    addUsage(who, result)
+  } catch (e) {
+    result = { text: `⚠️ ${e.message}`, input: 0, output: 0 }
+  }
+  return sendCompletion(res, body, model, result)
 }
 
 /** Démarre la passerelle ; renvoie une fonction d'arrêt. */
