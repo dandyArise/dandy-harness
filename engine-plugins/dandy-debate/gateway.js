@@ -233,7 +233,11 @@ async function completions(req, res, body) {
       let session = RESUME ? claudeSessions.get(key) : undefined
       // Fil compacté par le moteur, ou session trop longue : on repart d'un résumé.
       if (session && (turns.length <= session.sent || session.calls >= MAX_RESUMED_CALLS)) session = undefined
-      const prompt = session ? deltaPrompt(turns.slice(session.sent)) : await compactPrompt(body.messages, apiKey)
+      // Salutation : la consigne cite déjà le message humain ; sans historique, Claude ne
+      // ressort pas un vieux sujet du fil (« reprendre la discussion sur… ») pour un « hello ».
+      const prompt = gatewayState.mode === 'greet'
+        ? `${turns[turns.length - 1]?.text ?? ''}${budget()}`
+        : session ? deltaPrompt(turns.slice(session.sent)) : await compactPrompt(body.messages, apiKey)
       if (process.env.DANDY_DEBATE_DEBUG) writeFileSync(join(tmpdir(), 'dandy-gateway-last-prompt.txt'), prompt)
       result = await askClaude(prompt, cwd, session?.id)
       // +1 : la réponse de Claude reviendra dans le fil, il l'a déjà dans sa session.
