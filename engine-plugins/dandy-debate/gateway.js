@@ -175,6 +175,8 @@ function parseClaudeResult(r, sessionId) {
   }
 }
 
+const NO_PROJECT_MODES = new Set(['greet', 'chat'])
+
 async function askClaude(prompt, cwd, resumeId) {
   const dir = mkdtempSync(join(tmpdir(), 'dandy-claude-'))
   try {
@@ -183,7 +185,9 @@ async function askClaude(prompt, cwd, resumeId) {
     const sessionId = resumeId ?? randomUUID()
     const cap = OUTPUT_CAP[gatewayState.mode] ?? OUTPUT_CAP.chat
     const r = await run('claude', claudeArgs(system, sessionId, Boolean(resumeId)), {
-      input: prompt, cwd, timeoutMs: 15 * 60_000,
+      // Discussion (salutation, échange libre) : aucun dossier de projet, Claude répond au
+      // message sans se croire dans un dépôt. Débat et revue lisent le code du dossier.
+      input: prompt, cwd: NO_PROJECT_MODES.has(gatewayState.mode) ? dir : cwd, timeoutMs: 15 * 60_000,
       env: { ...process.env, CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(cap) },
     })
     return parseClaudeResult(r, sessionId)
