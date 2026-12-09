@@ -106,6 +106,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "#,
             )
             .initialization_script(include_str!("model-menu.js"))
+            .initialization_script(include_str!("agent-badges.js"))
+            .initialization_script(include_str!("debate-ui.js"))
             .initialization_script(if probe.enabled() {
                 startup_probe::SCRIPT
             } else {

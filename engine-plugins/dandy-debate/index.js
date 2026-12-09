@@ -1,0 +1,313 @@
+// Mode Débat de Dandy Harness.
+//   /debat <besoin>            PO (modèle de la séance, LM Studio) et architecte (Claude Code)
+//                              parlent à tour de rôle, 3 allers-retours max, puis le PO
+//                              rédige la spec.
+//   /debat relancer [consigne] 3 nouveaux allers-retours, avec une consigne facultative.
+//   /debat valider             Codex implémente la spec, Claude relit ; une correction max.
+//   /debat stop                Arrête le débat après l'intervention en cours.
+// Chaque intervention est un vrai tour de l'agent avec le modèle du rôle : la réponse porte
+// sa source, et l'app affiche le badge de son auteur.
+import { randomUUID } from 'node:crypto'
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { gatewayState, startGateway } from './gateway.js'
+import { isSmallTalk } from './smalltalk.js'
+
+export const name = 'dandy-debate'
+export const inject = ['commands']
+
+const PORT = Number(process.env.DANDY_DEBATE_PORT || 18701)
+const MAX_ROUNDS = 3
+const ARCHITECT = { provider: 'claude-cli', model: 'claude' }
+const DEVELOPER = { provider: 'codex-cli', model: 'codex' }
+const USAGE = 'Usage : /debat <besoin> | /debat relancer [consigne] | /debat valider | /debat stop'
+
+const states = new Map()
+
+const ownPrompts = new Set()
+
+function userMessage(text) {
+  const id = randomUUID()
+  ownPrompts.add(id)
+  return Object.freeze({
+    id,
+    role: 'user',
+    content: Object.freeze([Object.freeze({ type: 'text', text })]),
+    source: Object.freeze({ kind: 'user' }),
+  })
+}
+
+function cwdOf(agent) {
+  const header = agent?.session?.header
+  return header?.cwd ?? header?.meta?.cwd ?? agent?.options?.cwd
+}
+
+/** Dernier texte produit par l'assistant dans la séance (pour détecter l'accord). */
+function lastAssistantText(agent) {
+  let messages
+  try { messages = agent.session.deriveMessages() } catch { return '' }
+  if (!Array.isArray(messages)) return ''
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (m?.role === 'assistant') {
+      return (m.content ?? []).filter((b) => b?.type === 'text').map((b) => b.text).join('\n')
+    }
+  }
+  return ''
+}
+
+const agreed = (text) => /(^|\n)\s*\**ACCORD\**\s*\.?\s*$/i.test(text.trim())
+
+/** Joue un tour : sélectionne le modèle du rôle, poste la consigne, attend la fin. */
+async function speak(agent, selection, prompt, mode = 'debate') {
+  gatewayState.cwd = cwdOf(agent)
+  gatewayState.mode = mode
+  gatewayState.sessionKey = agent.id
+  agent.model.select(selection)
+  agent.followup(userMessage(prompt))
+  for (let i = 0; i < 50 && agent.status !== 'running'; i++) await new Promise((r) => setTimeout(r, 100))
+  await agent.whenIdle()
+  return lastAssistantText(agent)
+}
+
+const PO_RULES = 'Tu es le Product Owner / chef de projet de l’équipe (rôle « po »). Concentre-toi sur le besoin, la valeur, les user stories et les critères d’acceptation. N’appelle aucun outil ni sous-agent : réponds directement, de façon concise.'
+const ARCH_RULES = 'Tu es l’architecte / tech lead de l’équipe (rôle « architect »). Challenge la proposition du PO : faisabilité, architecture, risques, alternatives. Tu peux lire le code du dossier courant si utile, sans le modifier. Réponds de façon concise.'
+const AGREE = 'Si tu es d’accord sans réserve avec la proposition actuelle, termine ton message par une dernière ligne contenant uniquement : ACCORD'
+
+async function runRounds(agent, state, opening) {
+  let poAgreed = false
+  let archAgreed = false
+  for (let round = 1; round <= MAX_ROUNDS && !state.stop; round++) {
+    const poText = await speak(agent, state.po,
+      `[Débat · tour ${round}/${MAX_ROUNDS} · PO]\n${PO_RULES}\n${round === 1 ? opening : 'Réagis à la dernière intervention de l’architecte.'}\n${AGREE}`)
+    poAgreed = agreed(poText)
+    if (state.stop) break
+    if (round > 1 && poAgreed && archAgreed) break
+    const archText = await speak(agent, ARCHITECT,
+      `[Débat · tour ${round}/${MAX_ROUNDS} · Architecte]\n${ARCH_RULES}\nRéponds à la dernière intervention du PO.\n${AGREE}`)
+    archAgreed = agreed(archText)
+    if (poAgreed && archAgreed) break
+  }
+  if (state.stop) return
+  await speak(agent, state.po,
+    `[Débat · Spécification · PO]\n${PO_RULES}\nRédige la spécification consolidée issue du débat : contexte, user stories, critères d’acceptation, décisions d’architecture retenues, hors périmètre, points ouverts. ${poAgreed && archAgreed ? 'Le PO et l’architecte sont d’accord.' : 'Le débat s’est arrêté à la limite de tours sans accord complet : liste les désaccords restants.'}\nN’ajoute aucune instruction sur les commandes : l’humain valide ou relance avec les boutons de l’app.`)
+}
+
+async function runImplementation(agent, state) {
+  gatewayState.codexSandbox = 'workspace-write'
+  try {
+    const impl = `Tu es le développeur (rôle « dev »). Implémente dans le dossier courant la spécification validée par l’humain (dernier message « Spécification » du PO ci-dessus), avec les tests. Termine par un résumé des fichiers modifiés et des tests lancés.`
+    await speak(agent, DEVELOPER, `[Débat · Implémentation · Codex]\n${impl}`)
+    if (state.stop) return
+    const review = `[Débat · Revue · Architecte]\n${ARCH_RULES}\nRelis le travail du développeur dans le dossier courant (git diff) au regard de la spécification. Si tout est bon, termine par une ligne contenant uniquement : APPROUVÉ. Sinon, liste précisément les corrections à faire.`
+    const verdict = await speak(agent, ARCHITECT, review, 'review')
+    if (state.stop || /(^|\n)\s*\**APPROUV[ÉE]\**\s*$/i.test(verdict.trim())) return
+    await speak(agent, DEVELOPER, '[Débat · Corrections · Codex]\nApplique les corrections demandées par l’architecte dans sa dernière revue, puis résume ce que tu as changé.')
+    if (state.stop) return
+    await speak(agent, ARCHITECT, `${review}\n(Seconde et dernière revue : ensuite la main revient à l’humain.)`, 'review')
+  } finally {
+    gatewayState.codexSandbox = 'read-only'
+  }
+}
+
+function launch(agent, state, work) {
+  state.running = true
+  state.stop = false
+  const restore = agent.model.current?.()
+  work()
+    .catch((e) => agent.ctx?.logger?.('dandy-debate')?.warn?.(e))
+    .finally(() => {
+      state.running = false
+      if (restore) agent.model.select(restore)
+    })
+}
+
+
+// ---- Mode groupe -------------------------------------------------------------------------
+// Hors débat, un message adressé à tout le monde (« à tous », « @claude »…) ou envoyé
+// pendant que /groupe est actif fait répondre Claude à son tour, après le lead.
+// L'interrupteur « Tous » vaut pour toutes les séances et survit au redémarrage de l'app.
+const GROUP_FILE = join(homedir(), '.dandy-harness', 'group-mode.json')
+// Actif par défaut ; le fichier ne garde que le choix de l'utilisateur.
+try { gatewayState.groupOn = JSON.parse(readFileSync(GROUP_FILE, 'utf8')).on !== false } catch {}
+function saveGroup() {
+  try {
+    mkdirSync(dirname(GROUP_FILE), { recursive: true })
+    writeFileSync(GROUP_FILE, JSON.stringify({ on: gatewayState.groupOn }))
+  } catch {}
+}
+const handled = new Map() // agent.id -> id du dernier message humain traité
+const TO_ALL = /(^|[\s,;:!?.])(@?tous|@?tout le monde|@all|@everyone|@claude|claude|entre vous|vous deux|débattez|discutez)([\s,;:!?.]|$)/i
+
+function textOf(message) {
+  return (message?.content ?? []).filter((b) => b?.type === 'text').map((b) => b.text).join('\n')
+}
+
+/** Dernier message humain (hors consignes postées par ce plugin) et ce qui le suit. */
+function lastHumanTurn(agent) {
+  let messages
+  try { messages = agent.session.deriveMessages() } catch { return undefined }
+  if (!Array.isArray(messages)) return undefined
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]
+    if (m?.role !== 'user') continue
+    // Contexte injecté par le moteur (heure, dossier…) : source propre au plugin, pas l'humain.
+    if (m.source?.kind !== undefined && m.source.kind !== 'user') continue
+    if (ownPrompts.has(m.id)) return undefined
+    return { message: m, after: messages.slice(i + 1) }
+  }
+  return undefined
+}
+
+
+// Échange de groupe structuré, inspiré des bonnes pratiques de délibération : chacun
+// argumente (affirmation, raison, preuve), le contradicteur reformule d'abord la position
+// adverse sous sa meilleure forme avant d'objecter, on concède ce qui est juste, et l'on
+// conclut toujours par une décision explicite (ou un arbitrage demandé à l'humain).
+// Claude parle au plus deux fois ; le lead (local, sans limite) fait le reste.
+// Cadre posé d'emblée : l'équipe sait ce qu'elle accepte et refuse, sans le renégocier à
+// chaque relance (objection soulevée par l'architecte lors d'un test).
+const GROUP_FRAME = 'Si la question est ambiguë ou sensible, commence par une ligne « Cadre : … » qui dit comment vous la traitez (par exemple fiction, jeu, analyse ou débat d’idées) et ce qui est hors limites (par exemple un plan visant des personnes réelles).'
+// Pas de rôles imposés en discussion : c'est l'humain qui les attribue s'il le souhaite.
+const GROUP_ROLES = 'Aucun rôle n’est imposé : si l’humain t’en a attribué un dans la discussion, tiens-le.'
+const GROUP_ARGUE = 'Sois bref : quelques phrases, avec une raison concrète par point ; développe seulement si c’est vraiment utile. N’appelle aucun outil.'
+async function runGroup(agent, state, lead, question) {
+  const topic = `Question de l’humain : « ${question} ».`
+  // 1. Claude : reformulation fidèle, accords, objection principale, alternative.
+  const objection = await speak(agent, ARCHITECT,
+    `[Groupe · Claude · objections]\nTu es Claude, dans une discussion avec l’humain et LM Studio. ${GROUP_ROLES} ${topic} LM Studio a donné sa position ci-dessus.\nRésume-la en une phrase, sous sa forme la plus solide, dis sur quoi tu es d’accord, puis ton objection principale (ou ce qui manque) et ton alternative. Si la question est ambiguë ou sensible et qu’aucun cadre n’est posé, propose-le. ${GROUP_ARGUE}\nSi tu es d’accord sans réserve, termine par une ligne contenant uniquement : ACCORD`, 'chat')
+  if (state.stop) return
+  let consensus = agreed(objection)
+  if (!consensus) {
+    // 2. Lead : concède ce qui est juste, défend le reste, position révisée.
+    const reply = await speak(agent, lead,
+      `[Groupe · LM Studio · réponse]\n${topic} ${GROUP_ROLES} Réponds aux objections de Claude : concède ce qui est juste, défends le reste, puis donne ta position révisée. ${GROUP_FRAME} ${GROUP_ARGUE}\nSi vous êtes maintenant d’accord, termine par une ligne contenant uniquement : ACCORD`)
+    if (state.stop) return
+    // 3. Claude, dernier mot (sauté si le lead se range à son avis : jetons économisés).
+    if (agreed(reply)) consensus = true
+    else {
+      const last = await speak(agent, ARCHITECT,
+        `[Groupe · Claude · dernier mot]\n${topic} Dernière intervention, 2 ou 3 phrases : dis si la position révisée de LM Studio te convient, et sinon le seul désaccord qui reste et pourquoi. Termine par ACCORD si tu es d’accord.`, 'chat')
+      consensus = agreed(last)
+    }
+    if (state.stop) return
+  }
+  // 4. Lead : conclusion et décision (le lead est local, la synthèse ne coûte rien).
+  await speak(agent, lead,
+    `[Groupe · LM Studio · conclusion]\n${topic} Conclus en quelques lignes, sans rien ajouter de nouveau :\n**Décision** : ${consensus ? 'la position commune, en une phrase.' : 'ta recommandation, en une phrase, en signalant que l’humain doit trancher.'}\n**Pourquoi** : les arguments décisifs, en une ou deux phrases.\n**Reste ouvert** : seulement s’il reste un désaccord ou un cadre à rappeler.\n**Prochaine étape** : une action concrète ; si la question reste ambiguë, repose-la à l’humain avec 2 ou 3 cadres au choix.`)
+}
+
+function maybeGroupReply(agent) {
+  if (!agent?.id || agent.status !== 'idle' || states.get(agent.id)?.running) return
+  const turn = lastHumanTurn(agent)
+  if (!turn || handled.get(agent.id) === turn.message.id) return
+  const text = textOf(turn.message).trim()
+  if (!text || text.startsWith('/')) return
+  const answered = turn.after.some((m) => m?.role === 'assistant')
+  const claudeAlready = turn.after.some((m) => m?.role === 'assistant' && m?.source?.provider === ARCHITECT.provider)
+  if (!answered || claudeAlready) return
+  if (!gatewayState.groupOn && !TO_ALL.test(text)) return
+  handled.set(agent.id, turn.message.id)
+  const state = states.get(agent.id) ?? { running: false, stop: false }
+  states.set(agent.id, state)
+  const lead = agent.model.current?.()
+  if (!lead) return
+  // Salutation, remerciement… : Claude répond aussi, mais en une phrase (≈1,5K jetons),
+  // sans lancer d'échange argumenté.
+  if (isSmallTalk(text)) {
+    launch(agent, state, () => speak(agent, ARCHITECT,
+      `[Groupe · Claude]
+Tu es Claude. L’humain a écrit : « ${text} ». LM Studio a déjà répondu. Réponds à ton tour en une seule phrase courte, sans répéter sa réponse.`, 'greet'))
+    return
+  }
+  launch(agent, state, () => runGroup(agent, state, { provider: lead.provider, model: lead.model }, text))
+}
+
+function toggleGroup(agent, arg) {
+  const wanted = /^(on|oui|1)$/i.test(arg) ? true : /^(off|non|0)$/i.test(arg) ? false : !gatewayState.groupOn
+  gatewayState.groupOn = wanted
+  saveGroup()
+  return { kind: 'success', text: wanted
+    ? 'Mode groupe activé : Claude répondra après le modèle de la séance à chacun de tes messages. /groupe off pour l’arrêter.'
+    : 'Mode groupe désactivé : Claude ne répond que si tu t’adresses à tous (« à tous », « @claude »).' }
+}
+
+function handle(invocation) {
+  const agent = invocation.agent
+  const input = invocation.rawInput.trim()
+  const [verb, ...rest] = input.split(/\s+/)
+  const arg = input.slice(verb.length).trim()
+  let state = states.get(agent.id)
+  const command = (verb || '').toLowerCase()
+
+  if (command === 'stop') {
+    if (!state?.running) return { kind: 'success', text: 'Aucun débat en cours.' }
+    state.stop = true
+    return { kind: 'success', text: 'Le débat s’arrêtera après l’intervention en cours.' }
+  }
+  if (state?.running) return { kind: 'error', text: 'Un débat est déjà en cours. /debat stop pour l’arrêter.' }
+  if (!input) return { kind: 'error', text: USAGE }
+
+  if (command === 'valider') {
+    if (!state) return { kind: 'error', text: 'Aucune spécification à valider : lance d’abord /debat <besoin>.' }
+    launch(agent, state, () => runImplementation(agent, state))
+    return { kind: 'success', text: 'Spécification validée : Codex implémente, puis Claude relit.' }
+  }
+  if (command === 'relancer') {
+    if (!state) return { kind: 'error', text: 'Aucun débat à relancer : lance d’abord /debat <besoin>.' }
+    const opening = arg
+      ? `L’humain relance le débat avec cette consigne : « ${arg} ». Reprends à partir de là.`
+      : 'L’humain relance le débat pour de nouveaux allers-retours : reprends là où vous en étiez.'
+    launch(agent, state, () => runRounds(agent, state, opening))
+    return { kind: 'success', text: `Débat relancé pour ${MAX_ROUNDS} allers-retours au maximum.` }
+  }
+
+  const current = agent.model.current?.()
+  if (!current) return { kind: 'error', text: 'Choisis d’abord le modèle du PO dans le sélecteur de modèle.' }
+  state = { po: { provider: current.provider, model: current.model }, running: false, stop: false }
+  states.set(agent.id, state)
+  launch(agent, state, () => runRounds(agent, state, `Voici le besoin exprimé par l’humain : « ${input} ». Ouvre le débat avec ton analyse.`))
+  return { kind: 'success', text: `Débat lancé : PO (${current.model}) ↔ architecte (Claude), ${MAX_ROUNDS} allers-retours au maximum.` }
+}
+
+export function apply(ctx) {
+  const stop = startGateway(PORT, ctx.logger?.('dandy-debate'))
+  ctx.on?.('dispose', stop)
+  ctx.commands.register({
+    definitionId: 'dandy-debate',
+    name: 'debat',
+    description: 'Débat PO ↔ architecte, puis implémentation par Codex après validation',
+    input: { hint: '<besoin> | relancer [consigne] | valider | stop' },
+    handler: (invocation) => handle(invocation),
+  })
+  ctx.commands.register({
+    definitionId: 'dandy-group',
+    name: 'groupe',
+    description: 'Discussion de groupe : Claude répond après le modèle de la séance à chaque message',
+    input: { hint: '[on | off]' },
+    handler: (invocation) => toggleGroup(invocation.agent, invocation.rawInput.trim()),
+  })
+  ctx.on('agent/status', ({ agent, status }) => {
+    if (status !== 'idle') return
+    // Laisse le moteur finir d'écrire le tour avant de lire la séance.
+    setTimeout(() => {
+      try { maybeGroupReply(agent) } catch (e) { ctx.logger?.('dandy-debate')?.warn?.(e) }
+    }, 300)
+  }, { global: true })
+  // Jetons du LLM local : chaque réponse écrite dans une séance porte son usage. On ne
+  // compte que les ajouts en direct (depuis le lancement), pas l'historique rejoué.
+  ctx.on('session/event', (_session, event) => {
+    if (event?.type !== 'assistant/message') return
+    const source = event.data?.message?.source
+    if (!source || !LOCAL_PROVIDER.test(source.provider ?? '')) return
+    const u = event.data?.usage
+    const local = gatewayState.usage.local
+    local.calls++
+    local.input += u?.inputTokens ?? 0
+    local.output += u?.outputTokens ?? 0
+    local.model = source.model ?? local.model
+  }, { global: true })
+}
+
+const LOCAL_PROVIDER = /lmstudio|lm-studio|ollama|llama|local/i

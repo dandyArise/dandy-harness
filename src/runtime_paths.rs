@@ -19,10 +19,16 @@ fn resolve_engine(override_root: Option<PathBuf>, resources: &Path) -> io::Resul
 }
 
 pub fn engine(resources: &Path) -> io::Result<PathBuf> {
-    resolve_engine(
+    let found = resolve_engine(
         env::var_os("DANDY_HARNESS_SOURCE").map(PathBuf::from),
         resources,
-    )
+    );
+    // Build de développement sans moteur embarqué : on retombe sur la source connue à la
+    // compilation, pour qu'un raccourci sans variable d'environnement lance la bonne app.
+    match (found, option_env!("DANDY_HARNESS_SOURCE")) {
+        (Err(_), Some(source)) => resolve_engine(Some(PathBuf::from(source)), resources),
+        (found, _) => found,
+    }
 }
 
 pub fn home() -> io::Result<PathBuf> {

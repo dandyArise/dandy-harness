@@ -1,0 +1,19 @@
+[package]
+name = "dandy-bus"
+version = "0.1.0"
+edition = "2021"
+description = "Bus MCP partagé de dandy harness : fil de messages commun entre ChatGPT, Claude et Codex"
+
+# Crate autonome, indépendante de l'application Tauri du dossier parent.
+[workspace]
+
+[dependencies]
+rmcp = { version = "3.12.1", features = ["server", "macros", "transport-streamable-http-server"] }
+axum = "0.8"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -1,0 +1,298 @@
+// Passerelle locale compatible OpenAI (/v1/chat/completions) qui fait répondre les CLI
+// installées : `claude -p` (abonnement Claude Code) et `codex exec` (abonnement ChatGPT).
+// Le moteur les voit comme deux fournisseurs ordinaires, donc chaque réponse est un vrai
+// message de la conversation, avec sa source (et son badge).
+//
+// Économie de jetons (Claude et Codex sont limités, LM Studio ne l'est pas) :
+// - aucune consigne système du moteur (date, dossier, outils…) n'est transmise ;
+// - seuls la consigne et les derniers messages passent ; le reste du fil est résumé par
+//   le modèle local (LM Studio) ;
+// - `claude -p` tourne avec un prompt système court, sans MCP, sans skills, et sans outils
+//   hors débat ou revue.
+import { spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
+const MODELS = [
+  { id: 'claude', owned_by: 'claude-code-cli' },
+  { id: 'codex', owned_by: 'codex-cli' },
+]
+
+const LMSTUDIO = (process.env.DANDY_LMSTUDIO_URL || 'http://127.0.0.1:1234').replace(/\/$/, '')
+const SUMMARY_MODEL = process.env.DANDY_SUMMARY_MODEL || 'qwen/qwen4-35b-a3b'
+const KEEP_RECENT = 3 // messages repris tels quels avant la consigne
+const RECENT_MAX_CHARS = 6000
+const CLAUDE_SYSTEM = 'You are one member of a small software team (PO, architect, developer, human decision-maker). Your role and task are given in the user message. Answer in French, directly and concisely. Do not mention the date, time or working directory unless the task needs them.'
+
+/** Contexte partagé avec la commande /debat (même processus). */
+export const gatewayState = {
+  cwd: undefined,
+  /** chat : aucun outil ; debate : lecture du code ; review : lecture + git diff. */
+  mode: 'chat',
+  codexModel: process.env.DANDY_CODEX_MODEL || 'gpt-6.1-terra',
+  codexSandbox: 'read-only',
+  /** Interrupteur « Tous » (mode groupe), lu par l'app. */
+  groupOn: true,
+  usage: {
+    claude: { calls: 0, input: 0, output: 0 },
+    codex: { calls: 0, input: 0, output: 0 },
+    /** LLM local de la séance (LM Studio…), compté par le plugin ; model = dernier modèle vu. */
+    local: { calls: 0, input: 0, output: 0, model: '' },
+  },
+}
+
+function textOf(content) {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content.map((part) => (part?.type === 'text' ? part.text : part?.text ?? '')).filter(Boolean).join('\n')
+}
+
+const LABEL = { user: 'HUMAIN / MODÉRATEUR', assistant: 'AUTRE AGENT', tool: 'RÉSULTAT D’OUTIL' }
+const clip = (text, max) => (text.length > max ? `${text.slice(0, max)}\n[…tronqué]` : text)
+
+/** Résumé du début du fil par le modèle local ; vide si LM Studio ne répond pas. */
+async function summarize(lines, apiKey) {
+  if (!lines.length) return ''
+  try {
+    const r = await fetch(`${LMSTUDIO}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
+      body: JSON.stringify({
+        model: SUMMARY_MODEL,
+        reasoning_effort: 'none',
+        max_tokens: 400,
+        messages: [
+          { role: 'system', content: 'Résume en français, en 120 mots au plus, les faits, décisions et questions ouvertes de cette discussion d’équipe. Pas de préambule.' },
+          { role: 'user', content: clip(lines.join('\n\n'), 60000) },
+        ],
+      }),
+      signal: AbortSignal.timeout(120_000),
+    })
+    const data = await r.json()
+    return String(data?.choices?.[0]?.message?.content || '').trim()
+  } catch {
+    return ''
+  }
+}
+
+/** Prompt minimal : résumé du début du fil + derniers messages + consigne. */
+const WORD_BUDGET = { greet: 30, chat: 80, debate: 300, review: 500 }
+const budget = () => process.env.DANDY_WORD_BUDGET === '0' ? '' : `\n(Longueur : ${WORD_BUDGET[gatewayState.mode] ?? WORD_BUDGET.chat} mots au plus.)`
+
+/** Messages utiles du fil : ni consignes système, ni contexte injecté par le moteur. */
+function cleanTurns(messages) {
+  return (messages || [])
+    .filter((m) => m.role !== 'system' && m.role !== 'developer')
+    .map((m) => ({ role: m.role, text: textOf(m.content).trim() }))
+    .filter((m) => m.text && !/^Time sampled while preparing turn/.test(m.text))
+}
+
+/** Suite d'une session Claude reprise : seulement les messages arrivés depuis son dernier tour. */
+function deltaPrompt(turns) {
+  const parts = turns.slice(0, -1).map((m) => `### ${LABEL[m.role] || m.role.toUpperCase()}\n${clip(m.text, RECENT_MAX_CHARS)}`)
+  parts.push(`### CONSIGNE\n${turns[turns.length - 1].text}${budget()}`)
+  return parts.join('\n\n')
+}
+
+async function compactPrompt(messages, apiKey) {
+  const turns = cleanTurns(messages)
+  const instruction = turns.pop()
+  if (!instruction) return ''
+  const recent = turns.slice(-KEEP_RECENT)
+  const older = turns.slice(0, -KEEP_RECENT).map((m) => `${LABEL[m.role] || m.role}: ${m.text}`)
+  const summary = await summarize(older, apiKey)
+  const parts = []
+  if (summary) parts.push(`### RÉSUMÉ DU DÉBUT DU FIL\n${summary}`)
+  for (const m of recent) parts.push(`### ${LABEL[m.role] || m.role.toUpperCase()}\n${clip(m.text, RECENT_MAX_CHARS)}`)
+  parts.push(`### CONSIGNE\n${instruction.text}${budget()}`)
+  return parts.join('\n\n')
+}
+
+function run(command, args, { input, cwd, timeoutMs, env }) {
+  return new Promise((resolve) => {
+    // Sous Windows, claude et codex sont des scripts .cmd : passage par le shell, arguments cités.
+    const shell = process.platform === 'win32'
+    const argv = shell ? args.map((a) => (a === '' ? '""' : /[\s"&|<>^()*,]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a)) : args
+    const child = spawn(command, argv, { cwd, shell, windowsHide: true, env: env ?? process.env })
+    let out = ''
+    let err = ''
+    const timer = setTimeout(() => child.kill(), timeoutMs)
+    child.stdout.on('data', (d) => { out += d })
+    child.stderr.on('data', (d) => { err += d })
+    child.on('error', (e) => { err += String(e) })
+    child.on('close', (code) => { clearTimeout(timer); resolve({ code, out, err }) })
+    child.stdin.end(input)
+  })
+}
+
+// Longueur des réponses selon le type d'intervention (levier 2). Le budget est écrit dans la
+// consigne : c'est lui qui raccourcit la réponse. Le plafond dur n'est qu'un filet de
+// sécurité, large, car le CLI renvoie une erreur (et facture quand même) s'il est atteint.
+const OUTPUT_CAP = { greet: 1000, chat: 3000, debate: 6000, review: 12000 }
+// Reprise d'une même session Claude par séance (levier 4) : désactivée par défaut. Mesuré
+// sur 4 tours enchaînés : 0,103 $ avec reprise contre 0,070 $ sans, car l'historique repris
+// grossit et le CLI réécrit le cache à chaque tour, alors que le prompt compact (résumé +
+// 3 derniers messages) reste court. DANDY_CLAUDE_RESUME=1 pour la réactiver.
+const RESUME = process.env.DANDY_CLAUDE_RESUME === '1'
+const MAX_RESUMED_CALLS = 30
+const claudeSessions = new Map() // `${séance}|${modèle}` -> { id, sent, calls }
+
+const CLAUDE_TOOLS = {
+  // Salutation : modèle le plus léger, une phrase suffit.
+  greet: { tools: '', model: process.env.DANDY_GREET_MODEL || 'haiku' },
+  chat: { tools: '' },
+  debate: { tools: 'Read,Grep,Glob' },
+  review: { tools: 'Read,Grep,Glob,Bash', allowed: 'Bash(git diff:*),Bash(git status:*),Bash(git log:*)' },
+}
+
+async function askClaude(prompt, cwd, resumeId) {
+  const dir = mkdtempSync(join(tmpdir(), 'dandy-claude-'))
+  try {
+    const system = join(dir, 'system.txt')
+    writeFileSync(system, CLAUDE_SYSTEM)
+    const mode = CLAUDE_TOOLS[gatewayState.mode] ?? CLAUDE_TOOLS.chat
+    const args = ['-p', '--output-format', 'json', '--system-prompt-file', system,
+      '--strict-mcp-config', '--disable-slash-commands', '--setting-sources', '', '--tools', mode.tools]
+    if (mode.allowed) args.push('--allowedTools', mode.allowed)
+    if (mode.model) args.push('--model', mode.model)
+    const sessionId = resumeId ?? randomUUID()
+    args.push(resumeId ? '--resume' : '--session-id', sessionId)
+    const cap = OUTPUT_CAP[gatewayState.mode] ?? OUTPUT_CAP.chat
+    const r = await run('claude', args, {
+      input: prompt, cwd, timeoutMs: 15 * 60_000,
+      env: { ...process.env, CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(cap) },
+    })
+    let data
+    try { data = JSON.parse(r.out) } catch {}
+    if (r.code !== 0 || !data || data.is_error) {
+      throw new Error(`claude -p a échoué (${r.code}) : ${String(data?.result || r.err || r.out).slice(-800)}`)
+    }
+    const u = data.usage || {}
+    const input = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0)
+    return {
+      text: String(data.result || '').trim(), input, output: u.output_tokens || 0,
+      cost: Number(data.total_cost_usd) || 0, cacheRead: u.cache_read_input_tokens || 0,
+      sessionId: data.session_id || sessionId,
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+async function askCodex(prompt, cwd) {
+  const dir = mkdtempSync(join(tmpdir(), 'dandy-codex-'))
+  const last = join(dir, 'last.txt')
+  try {
+    const args = ['exec', '--json', '--skip-git-repo-check', '-m', gatewayState.codexModel,
+      '--sandbox', gatewayState.codexSandbox, '--output-last-message', last]
+    if (cwd) args.push('-C', cwd)
+    args.push('-')
+    const r = await run('codex', args, { input: prompt, cwd, timeoutMs: 30 * 60_000 })
+    let text = ''
+    try { text = readFileSync(last, 'utf8').trim() } catch {}
+    let input = 0
+    let output = 0
+    for (const line of r.out.split(/\r?\n/)) {
+      if (!line.startsWith('{')) continue
+      try {
+        const event = JSON.parse(line)
+        const u = event.usage
+        if (u) { input += u.input_tokens || 0; output += u.output_tokens || 0 }
+      } catch {}
+    }
+    if (r.code !== 0 && !text) {
+      const tail = (r.err || r.out).split(/\r?\n/).filter((l) => /error|limit/i.test(l)).slice(-3).join('\n')
+      throw new Error(`codex exec a échoué (${r.code}) : ${tail || (r.err || r.out).slice(-800)}`)
+    }
+    return { text, input, output }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+function sendJson(res, status, body) {
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' })
+  res.end(JSON.stringify(body))
+}
+
+async function completions(req, res, body) {
+  const model = String(body.model || '')
+  const apiKey = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '')
+  const cwd = gatewayState.cwd
+  const who = model.startsWith('codex') ? 'codex' : 'claude'
+  let result
+  try {
+    if (who === 'codex') {
+      result = await askCodex(await compactPrompt(body.messages, apiKey), cwd)
+    } else {
+      const turns = cleanTurns(body.messages)
+      const key = `${gatewayState.sessionKey || 'default'}|${(CLAUDE_TOOLS[gatewayState.mode] ?? {}).model || 'default'}`
+      let session = RESUME ? claudeSessions.get(key) : undefined
+      // Fil compacté par le moteur, ou session trop longue : on repart d'un résumé.
+      if (session && (turns.length <= session.sent || session.calls >= MAX_RESUMED_CALLS)) session = undefined
+      // Salutation : la consigne cite déjà le message humain ; sans historique, Claude ne
+      // ressort pas un vieux sujet du fil (« reprendre la discussion sur… ») pour un « hello ».
+      const prompt = gatewayState.mode === 'greet'
+        ? `${turns[turns.length - 1]?.text ?? ''}${budget()}`
+        : session ? deltaPrompt(turns.slice(session.sent)) : await compactPrompt(body.messages, apiKey)
+      if (process.env.DANDY_DEBATE_DEBUG) writeFileSync(join(tmpdir(), 'dandy-gateway-last-prompt.txt'), prompt)
+      result = await askClaude(prompt, cwd, session?.id)
+      // +1 : la réponse de Claude reviendra dans le fil, il l'a déjà dans sa session.
+      if (RESUME) claudeSessions.set(key, { id: result.sessionId, sent: turns.length + 1, calls: (session?.calls ?? 0) + 1 })
+    }
+    const total = gatewayState.usage[who]
+    total.calls += 1
+    total.input += result.input
+    total.output += result.output
+    total.cost = (total.cost ?? 0) + (result.cost ?? 0)
+    total.cacheRead = (total.cacheRead ?? 0) + (result.cacheRead ?? 0)
+  } catch (e) {
+    result = { text: `⚠️ ${e.message}`, input: 0, output: 0 }
+  }
+  const text = result.text
+  const id = `chatcmpl-${randomUUID()}`
+  const created = Math.floor(Date.now() / 1000)
+  const usage = { prompt_tokens: result.input, completion_tokens: result.output, total_tokens: result.input + result.output }
+  if (!body.stream) {
+    return sendJson(res, 200, {
+      id, object: 'chat.completion', created, model,
+      choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: 'stop' }], usage,
+    })
+  }
+  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' })
+  const chunk = (delta, finish, extra = {}) => res.write(`data: ${JSON.stringify({
+    id, object: 'chat.completion.chunk', created, model,
+    choices: [{ index: 0, delta, finish_reason: finish }], ...extra,
+  })}\n\n`)
+  chunk({ role: 'assistant', content: text }, null)
+  chunk({}, 'stop', { usage })
+  res.write('data: [DONE]\n\n')
+  res.end()
+}
+
+/** Démarre la passerelle ; renvoie une fonction d'arrêt. */
+export function startGateway(port, logger) {
+  const server = createServer((req, res) => {
+    const chunks = []
+    req.on('data', (d) => { chunks.push(d) })
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8')
+      if (req.method === 'GET' && req.url.startsWith('/usage')) return sendJson(res, 200, { ...gatewayState.usage, groupOn: gatewayState.groupOn })
+      if (req.method === 'GET' && req.url.startsWith('/v1/models')) {
+        return sendJson(res, 200, { object: 'list', data: MODELS.map((m) => ({ ...m, object: 'model' })) })
+      }
+      if (req.method === 'POST' && req.url.startsWith('/v1/chat/completions')) {
+        let body
+        try { body = JSON.parse(raw) } catch { return sendJson(res, 400, { error: { message: 'JSON invalide' } }) }
+        return completions(req, res, body).catch((e) => sendJson(res, 500, { error: { message: String(e) } }))
+      }
+      sendJson(res, 404, { error: { message: 'introuvable' } })
+    })
+  })
+  server.on('error', (e) => logger?.warn?.(`dandy-debate : passerelle indisponible sur ${port} (${e.message})`))
+  server.listen(port, '127.0.0.1')
+  return () => server.close()
+}

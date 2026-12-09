@@ -1,0 +1,131 @@
+# Mode Débat (plugin moteur `dandy-debate`)
+
+Le PO (le modèle choisi dans la séance, par exemple Qwen via LM Studio) et l'architecte
+(Claude Code) parlent chacun leur tour, en messages séparés portant le badge de leur auteur.
+
+Dans l'app, tout se fait sans taper de commande (script `src/debate-ui.js`) :
+
+- **Débattre**, au-dessus du champ de saisie, lance un débat sur le texte saisi.
+- **Tous** (actif par défaut) : le modèle de la séance répond, Claude objecte, le modèle de la séance conclut par une décision. Aucun rôle n'est imposé : tu les attribues dans ton message si tu veux. Les réponses restent courtes (quelques phrases).
+  Sans l'interrupteur, Claude répond quand tu t'adresses à tous (« à tous », « @claude »).
+- **Stop** arrête un débat en cours.
+- Sous la spec du PO, **Valider la spec** et **Relancer le débat**.
+- Les consignes internes du débat sont repliées en une ligne (« Débat · tour 1/3 · PO »).
+
+Les commandes restent disponibles en secours :
+
+| Commande | Effet |
+| --- | --- |
+| `/debat <besoin>` | 3 allers-retours au plus (moins si les deux écrivent `ACCORD`), puis le PO rédige la spec. |
+| `/debat relancer [consigne]` | Relance 3 allers-retours sur la même séance, avec une consigne facultative. |
+| `/debat valider` | Codex implémente la spec, Claude relit, Codex corrige une fois au plus, Claude relit encore. |
+| `/debat stop` | Arrête après l'intervention en cours. |
+| `/groupe on` · `/groupe off` | Active ou coupe le mode groupe. |
+
+Claude et Codex passent par une passerelle locale compatible OpenAI (`gateway.js`,
+`127.0.0.1:18701`, port modifiable par `DANDY_DEBATE_PORT`) qui appelle `claude -p` et
+`codex exec`. Les réponses portent donc la source `claude-cli/claude` ou `codex-cli/codex`.
+Codex tourne en `read-only`, sauf pendant `/debat valider` où il passe en `workspace-write`.
+Le modèle Codex se règle avec `DANDY_CODEX_MODEL` (défaut `gpt-6.1-terra`).
+
+## Économie de jetons
+
+LM Studio n'a pas de limite, Claude et Codex en ont. La passerelle n'envoie donc à Claude et
+à Codex que le strict minimum :
+
+- aucune consigne système du moteur (date, dossier, liste d'outils…) ;
+- la consigne, les 3 derniers messages, et un résumé du reste du fil rédigé par Qwen ;
+- `claude -p` avec un prompt système court, sans MCP, sans skills et sans outils
+  (lecture du code seulement pendant un débat, `git diff` pendant une revue).
+
+Mesuré : environ 42 500 jetons d'entrée par réponse de Claude avant, environ 1 500 après.
+En mode groupe, Claude répond à une salutation en une phrase (≈1,5K jetons), sans lancer d'échange argumenté.
+Le compteur « Claude · Codex » à droite des boutons totalise les jetons depuis le lancement.
+
+## Installation dans le profil `data/profiles/web`
+
+1. Lien vers le plugin :
+
+   ```powershell
+   New-Item -ItemType Junction -Path data\profiles\web\node_modules\dandy-debate -Target engine-plugins\dandy-debate
+   ```
+
+2. Dans `cordis.patch.yml`, sous `llm-pi-ai` → `config.providers` :
+
+   ```yaml
+   claude-cli:
+     displayName: Claude Code
+     api: openai-completions
+     baseURL: http://127.0.0.1:18701/v1
+     apiKeyEnv: LM_API_TOKEN   # ignorée par la passerelle, mais le moteur exige une clé nommée
+     streamIdleTimeoutMs: 3600000
+     models:
+       - id: claude
+         name: Claude
+   codex-cli:
+     displayName: Codex
+     api: openai-completions
+     baseURL: http://127.0.0.1:18701/v1
+     apiKeyEnv: LM_API_TOKEN
+     streamIdleTimeoutMs: 3600000
+     models:
+       - id: codex
+         name: Codex (développeur)
+   ```
+
+   Puis en fin de fichier :
+
+   ```yaml
+   - insert:
+       - id: dandy-debate
+         name: dandy-debate
+   ```
+
+3. Si le moteur signale `Cannot find package '@deepseek-ai/dsh-timeout'`, ajouter le lien
+   manquant vers le paquet du moteur :
+
+   ```powershell
+   New-Item -ItemType Junction -Path data\profiles\web\node_modules\@deepseek-ai\dsh-timeout -Target $env:DANDY_HARNESS_SOURCE\packages\util\timeout
+   ```
+
+4. Relancer Dandy Harness. `GET http://127.0.0.1:18701/v1/models` doit lister `claude` et `codex`.
+
+## Mode Discussion (profil, recommandé par défaut)
+
+En discussion, le modèle de la séance n'a besoin ni d'AGENTS.md, ni des skills, ni des outils : avec eux,
+un simple « hello » coûtait 12 000 à 15 000 jetons ; sans, environ 2 000. Dans
+`cordis.patch.yml`, mettre `default: discussion` et `selectedDefault: discussion` sous
+`agent-preset-registry`, puis ajouter :
+
+```yaml
+- insert:
+    - id: preset-discussion
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: discussion
+        name: Mode Discussion
+        description: Discussion d'équipe légère (sans AGENTS.md, skills ni outils).
+        order: 0.5
+        plugins:
+          - id: persona
+            name: '@deepseek-ai/dsh-persona'
+            config:
+              prefix: >-
+                Tu discutes avec l'humain, Claude et Codex. Aucun rôle n'est imposé :
+                l'humain en attribue s'il le souhaite, et tu tiens alors le tien. Réponds en
+                français, en quelques phrases ; développe seulement si c'est vraiment utile.
+                Tu n'as pas d'outils dans ce mode : raisonne et argumente.
+          - id: compaction
+            name: cordis:group
+            group: true
+            isolate:
+              compaction: true
+              toolResultPruner: true
+            config:
+              - id: compaction-basic
+                name: '@deepseek-ai/dsh-compaction-basic'
+              - id: command-compact
+                name: '@deepseek-ai/dsh-command-compact'
+```
+
+Pour coder, choisir Mode standard ou Mode Claudex dans le sélecteur de mode.
