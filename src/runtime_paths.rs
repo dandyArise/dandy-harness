@@ -19,16 +19,18 @@ fn resolve_engine(override_root: Option<PathBuf>, resources: &Path) -> io::Resul
 }
 
 pub fn engine(resources: &Path) -> io::Result<PathBuf> {
-    let found = resolve_engine(
-        env::var_os("DANDY_HARNESS_SOURCE").map(PathBuf::from),
-        resources,
-    );
-    // Build de développement sans moteur embarqué : on retombe sur la source connue à la
-    // compilation, pour qu'un raccourci sans variable d'environnement lance la bonne app.
-    match (found, option_env!("DANDY_HARNESS_SOURCE")) {
-        (Err(_), Some(source)) => resolve_engine(Some(PathBuf::from(source)), resources),
-        (found, _) => found,
+    if let Some(source) = env::var_os("DANDY_HARNESS_SOURCE") {
+        return resolve_engine(Some(PathBuf::from(source)), resources);
     }
+    // Build de développement : la source connue à la compilation passe avant le moteur
+    // embarqué, pour que tout lancement (raccourci, épingle, exe installé) prenne le moteur
+    // à jour. Si cette source a disparu, on garde le moteur embarqué.
+    if let Some(source) = option_env!("DANDY_HARNESS_SOURCE") {
+        if let Ok(root) = resolve_engine(Some(PathBuf::from(source)), resources) {
+            return Ok(root);
+        }
+    }
+    resolve_engine(None, resources)
 }
 
 pub fn home() -> io::Result<PathBuf> {

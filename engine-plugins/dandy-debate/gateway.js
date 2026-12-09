@@ -25,7 +25,7 @@ const LMSTUDIO = (process.env.DANDY_LMSTUDIO_URL || 'http://127.0.0.1:1234').rep
 const SUMMARY_MODEL = process.env.DANDY_SUMMARY_MODEL || 'qwen/qwen4-35b-a3b'
 const KEEP_RECENT = 3 // messages repris tels quels avant la consigne
 const RECENT_MAX_CHARS = 6000
-const CLAUDE_SYSTEM = 'You are one member of a small software team (PO, architect, developer, human decision-maker). Your role and task are given in the user message. Answer in French, directly and concisely. Do not mention the date, time or working directory unless the task needs them.'
+const CLAUDE_SYSTEM = 'You are Claude, taking part in a conversation with a human and other AI agents. Follow the instruction in the user message. Take on a role only if the human or the instruction gives you one; never ask for a role. Answer in French, directly and concisely. Do not mention the date, time or working directory unless the task needs them.'
 
 /** Contexte partagé avec la commande /debat (même processus). */
 export const gatewayState = {
