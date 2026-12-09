@@ -39,6 +39,8 @@ export const gatewayState = {
   usage: {
     claude: { calls: 0, input: 0, output: 0 },
     codex: { calls: 0, input: 0, output: 0 },
+    /** LLM local de la séance (LM Studio…), compté par le plugin ; model = dernier modèle vu. */
+    local: { calls: 0, input: 0, output: 0, model: '' },
   },
 }
 

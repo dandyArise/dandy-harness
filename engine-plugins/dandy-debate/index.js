@@ -295,4 +295,19 @@ export function apply(ctx) {
       try { maybeGroupReply(agent) } catch (e) { ctx.logger?.('dandy-debate')?.warn?.(e) }
     }, 300)
   }, { global: true })
+  // Jetons du LLM local : chaque réponse écrite dans une séance porte son usage. On ne
+  // compte que les ajouts en direct (depuis le lancement), pas l'historique rejoué.
+  ctx.on('session/event', (_session, event) => {
+    if (event?.type !== 'assistant/message') return
+    const source = event.data?.message?.source
+    if (!source || !LOCAL_PROVIDER.test(source.provider ?? '')) return
+    const u = event.data?.usage
+    const local = gatewayState.usage.local
+    local.calls++
+    local.input += u?.inputTokens ?? 0
+    local.output += u?.outputTokens ?? 0
+    local.model = source.model ?? local.model
+  }, { global: true })
 }
+
+const LOCAL_PROVIDER = /lmstudio|lm-studio|ollama|llama|local/i

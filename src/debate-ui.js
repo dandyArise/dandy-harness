@@ -178,7 +178,12 @@
       groupOn = u.groupOn === true;
       document.querySelector('.dh-debate-bar .dh-all')?.setAttribute('aria-pressed', String(groupOn));
       const part = (name, color, x) => `<b style="color:${color}">${name}</b> ${fmt(x.input + x.output)}`;
-      el.innerHTML = `${part('Claude', '#e8875b', u.claude)} · ${part('Codex', '#34d399', u.codex)}`;
+      // LLM local : nom de la famille du modèle réellement utilisé (« Qwen », « Gemma »…),
+      // ou « Local » tant qu'aucune réponse n'a été comptée.
+      const local = u.local || { input: 0, output: 0, model: '' };
+      const fam = String(local.model || '').split('/').pop().split(/[-_:\s.]/)[0].replace(/[^\p{L}\p{N}]/gu, '').replace(/\d+$/, '');
+      const localName = fam ? fam[0].toUpperCase() + fam.slice(1) : 'Local';
+      el.innerHTML = `${part(localName, '#a78bfa', local)} · ${part('Claude', '#e8875b', u.claude)} · ${part('Codex', '#34d399', u.codex)}`;
     } catch {
       el.textContent = '';
     }
