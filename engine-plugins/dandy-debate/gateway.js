@@ -228,6 +228,13 @@ function sendJson(res, status, body) {
   res.end(JSON.stringify(body))
 }
 
+/** Consigne de salutation postée par le plugin : le moteur peut ajouter après elle un
+ * message de contexte (dossier, heure…), qui n'est pas la consigne. */
+function greetInstruction(turns) {
+  const own = [...turns].reverse().find((m) => m.role === 'user' && /^\[(Groupe|Débat)/.test(m.text))
+  return (own ?? turns[turns.length - 1])?.text ?? ''
+}
+
 /** Tour de Claude : prompt compact (ou suite de session reprise), puis appel du CLI. */
 async function claudeTurn(messages, apiKey, cwd) {
   const turns = cleanTurns(messages)
@@ -238,7 +245,7 @@ async function claudeTurn(messages, apiKey, cwd) {
   // Salutation : la consigne cite déjà le message humain ; sans historique, Claude ne
   // ressort pas un vieux sujet du fil (« reprendre la discussion sur… ») pour un « hello ».
   const prompt = gatewayState.mode === 'greet'
-    ? `${turns[turns.length - 1]?.text ?? ''}${budget()}`
+    ? `${greetInstruction(turns)}${budget()}`
     : session ? deltaPrompt(turns.slice(session.sent)) : await compactPrompt(messages, apiKey)
   if (process.env.DANDY_DEBATE_DEBUG) writeFileSync(join(tmpdir(), 'dandy-gateway-last-prompt.txt'), prompt)
   const result = await askClaude(prompt, cwd, session?.id)
