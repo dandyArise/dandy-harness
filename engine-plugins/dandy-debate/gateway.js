@@ -141,8 +141,7 @@ const MAX_RESUMED_CALLS = 30
 const claudeSessions = new Map() // `${séance}|${modèle}` -> { id, sent, calls }
 
 const CLAUDE_TOOLS = {
-  // Salutation : modèle le plus léger, une phrase suffit.
-  greet: { tools: '', model: process.env.DANDY_GREET_MODEL || 'haiku' },
+  greet: { tools: '' },
   chat: { tools: '' },
   debate: { tools: 'Read,Grep,Glob' },
   review: { tools: 'Read,Grep,Glob,Bash', allowed: 'Bash(git diff:*),Bash(git status:*),Bash(git log:*)' },
@@ -154,7 +153,8 @@ function claudeArgs(systemFile, sessionId, resume) {
   const args = ['-p', '--output-format', 'json', '--system-prompt-file', systemFile,
     '--strict-mcp-config', '--disable-slash-commands', '--setting-sources', '', '--tools', mode.tools]
   if (mode.allowed) args.push('--allowedTools', mode.allowed)
-  if (mode.model) args.push('--model', mode.model)
+  // Toujours Opus en effort bas (choix de l'utilisateur), réglable par variables d'environnement.
+  args.push('--model', process.env.DANDY_CLAUDE_MODEL || 'opus', '--effort', process.env.DANDY_CLAUDE_EFFORT || 'low')
   args.push(resume ? '--resume' : '--session-id', sessionId)
   return args
 }
@@ -231,7 +231,7 @@ function sendJson(res, status, body) {
 /** Tour de Claude : prompt compact (ou suite de session reprise), puis appel du CLI. */
 async function claudeTurn(messages, apiKey, cwd) {
   const turns = cleanTurns(messages)
-  const key = `${gatewayState.sessionKey || 'default'}|${(CLAUDE_TOOLS[gatewayState.mode] ?? {}).model || 'default'}`
+  const key = `${gatewayState.sessionKey || 'default'}|${process.env.DANDY_CLAUDE_MODEL || 'opus'}`
   let session = RESUME ? claudeSessions.get(key) : undefined
   // Fil compacté par le moteur, ou session trop longue : on repart d'un résumé.
   if (session && (turns.length <= session.sent || session.calls >= MAX_RESUMED_CALLS)) session = undefined
