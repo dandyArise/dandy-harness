@@ -181,13 +181,14 @@ async function runGroup(agent, state, lead, question) {
   const objection = await speak(agent, ARCHITECT,
     `[Groupe · Claude · objections]\nTu es Claude, dans une discussion avec l’humain et LM Studio. ${GROUP_ROLES} ${topic} LM Studio a donné sa position ci-dessus.\nRésume-la en une phrase, sous sa forme la plus solide, dis sur quoi tu es d’accord, puis ton objection principale (ou ce qui manque) et ton alternative. Si la question est ambiguë ou sensible et qu’aucun cadre n’est posé, propose-le. ${GROUP_ARGUE}\nSi tu es d’accord sans réserve, ne fais pas d’objection : ${CLOSE} Termine alors par une ligne contenant uniquement : ACCORD`, 'chat')
   if (state.stop || agreed(objection)) return
-  // 2. LM Studio : concède, défend, position révisée ; s'il se range, il clôt.
-  const reply = await speak(agent, lead,
-    `[Groupe · LM Studio · réponse]\n${topic} ${GROUP_ROLES} Réponds aux objections de Claude : concède ce qui est juste, défends le reste, puis donne ta position révisée. ${GROUP_FRAME} ${GROUP_ARGUE}\nSi vous êtes maintenant d’accord : ${CLOSE} Termine alors par une ligne contenant uniquement : ACCORD`)
-  if (state.stop || agreed(reply)) return
-  // 3. Claude a le dernier mot et clôt.
+  // 2. LM Studio : concède, défend, position révisée.
+  await speak(agent, lead,
+    `[Groupe · LM Studio · réponse]\n${topic} ${GROUP_ROLES} Réponds aux objections de Claude : concède ce qui est juste, défends le reste, puis donne ta position révisée. ${GROUP_FRAME} ${GROUP_ARGUE}\nNe conclus pas : Claude clôt la discussion juste après toi.`)
+  if (state.stop) return
+  // 3. Claude a le dernier mot et clôt : autant d'interventions pour chacun (LM Studio
+  //    a répondu à l'humain puis à Claude ; Claude objecte puis clôt).
   await speak(agent, ARCHITECT,
-    `[Groupe · Claude · clôture]\n${topic} Dernière intervention de la discussion. ${CLOSE} Termine par ACCORD si la position révisée de LM Studio te convient.`, 'chat')
+    `[Groupe · Claude · clôture]\n${topic} Dernière intervention de la discussion. ${CLOSE} Dans la Décision, dis si la position révisée de LM Studio te convient.`, 'chat')
 }
 
 // Après la clôture : l'humain poursuit, ou fait conclure par Claude ou Codex

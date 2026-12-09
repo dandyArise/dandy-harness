@@ -31,6 +31,7 @@
     .dh-spec-actions { display: flex; gap: 6px; margin: 8px 0 4px; }
     .dh-spec-actions button.dh-primary { color: #34d399; border-color: #34d399; }
     [data-dh-internal] > * { display: none !important; }
+    [data-dh-marker] { display: none !important; }
     [data-dh-internal]::before {
       content: attr(data-dh-internal); display: block; width: 100%; text-align: center;
       font: 500 11px/18px system-ui, sans-serif; letter-spacing: .03em; opacity: .5;
@@ -161,6 +162,10 @@
       );
       last.appendChild(actions);
     }
+    // Ligne « ACCORD » : marqueur technique de fin d'échange, inutile à l'écran.
+    document.querySelectorAll('[data-chat-group-part="response"] p:not([data-dh-marker])').forEach((p) => {
+      if (/^\s*ACCORD\s*$/.test(p.textContent || '')) p.setAttribute('data-dh-marker', '');
+    });
     addRetryArrows();
     ensureBar();
   };
