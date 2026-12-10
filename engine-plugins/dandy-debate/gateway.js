@@ -196,6 +196,10 @@ async function askClaude(prompt, cwd, resumeId) {
   }
 }
 
+const CODEX_CHAT_SYSTEM = 'Tu es Codex, le développeur d’une équipe (l’humain, LM Studio, Claude). Réponds directement, brièvement, en français, sans outil.'
+const CODEX_NO_TOOLS = ['features.shell_tool=false', 'web_search="disabled"', 'features.apply_patch_freeform=false',
+  'include_apply_patch_tool=false', 'features.unified_exec=false', 'tools.view_image=false'].flatMap((c) => ['-c', c])
+
 async function askCodex(prompt, cwd) {
   const dir = mkdtempSync(join(tmpdir(), 'dandy-codex-'))
   const last = join(dir, 'last.txt')
@@ -205,6 +209,12 @@ async function askCodex(prompt, cwd) {
       '--sandbox', gatewayState.codexSandbox, '--output-last-message', last,
       // Sans config utilisateur, l'effort réglé dans config.toml ne s'applique plus.
       '-c', `model_reasoning_effort="${process.env.DANDY_CODEX_EFFORT || 'low'}"`]
+    // Discussion : consigne système courte et sans outils (≈16K → ≈10K jetons d'entrée).
+    if (NO_PROJECT_MODES.has(gatewayState.mode)) {
+      const instructions = join(dir, 'instructions.txt')
+      writeFileSync(instructions, CODEX_CHAT_SYSTEM)
+      args.push('-c', `model_instructions_file="${instructions.replaceAll('\\', '/')}"`, ...CODEX_NO_TOOLS)
+    }
     if (cwd) args.push('-C', cwd)
     args.push('-')
     const r = await run('codex', args, { input: prompt, cwd, timeoutMs: 30 * 60_000 })
