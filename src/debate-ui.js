@@ -32,6 +32,8 @@
     .dh-spec-actions button.dh-primary { color: #34d399; border-color: #34d399; }
     [data-dh-internal] > * { display: none !important; }
     [data-dh-marker] { display: none !important; }
+    /* Discussion de groupe : les badges d'agent suffisent, pas de séparateur « Groupe · … ». */
+    [data-dh-internal^="Groupe"] { display: none !important; }
     [data-dh-internal]::before {
       content: attr(data-dh-internal); display: block; width: 100%; text-align: center;
       font: 500 11px/18px system-ui, sans-serif; letter-spacing: .03em; opacity: .5;
