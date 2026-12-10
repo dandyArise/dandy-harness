@@ -11,9 +11,9 @@
 //   hors débat ou revue.
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 const MODELS = [
@@ -96,6 +96,39 @@ function deltaPrompt(turns) {
   parts.push(`### CONSIGNE\n${turns[turns.length - 1].text}${budget()}`)
   return parts.join('\n\n')
 }
+
+/** Auteur d'une consigne postée par le plugin : « [Groupe · Claude · …] » → Claude. */
+function speakerOf(instruction) {
+  const m = /^\[(?:Groupe|Débat)[^\]]*?·\s*(Claude|Codex|LM Studio)/.exec(instruction)
+  return m?.[1]
+}
+
+/** Discussion : le dernier message de l'humain et le dernier message de chaque autre agent,
+ * rien d'autre (ni historique, ni résumé). `self` : l'agent appelé, exclu. */
+function chatPrompt(messages, self) {
+  const turns = cleanTurns(messages)
+  const instruction = turns.pop()
+  if (!instruction) return ''
+  const own = (m) => m.role === 'user' && /^\[(Groupe|Débat)/.test(m.text)
+  let start = -1
+  for (let i = turns.length - 1; i >= 0; i--) if (turns[i].role === 'user' && !own(turns[i])) { start = i; break }
+  const last = new Map() // agent -> dernier texte
+  let speaker = 'LM Studio' // le modèle de la séance répond le premier à l'humain
+  for (const m of turns.slice(start + 1)) {
+    if (own(m)) speaker = speakerOf(m.text) ?? speaker
+    else if (m.role === 'assistant') last.set(speaker, m.text)
+  }
+  last.delete(self)
+  const parts = []
+  if (start >= 0) parts.push(`### HUMAIN\n${clip(turns[start].text, RECENT_MAX_CHARS)}`)
+  for (const [agent, text] of last) parts.push(`### ${agent.toUpperCase()}\n${clip(text, RECENT_MAX_CHARS)}`)
+  parts.push(`### CONSIGNE\n${instruction.text}${budget()}`)
+  return parts.join('\n\n')
+}
+
+/** Prompt selon le type d'intervention : discussion réduite au strict nécessaire. */
+const promptFor = (messages, apiKey, self) =>
+  gatewayState.mode === 'chat' ? chatPrompt(messages, self) : compactPrompt(messages, apiKey)
 
 async function compactPrompt(messages, apiKey) {
   const turns = cleanTurns(messages)
@@ -199,8 +232,7 @@ async function askClaude(prompt, cwd, resumeId) {
 const CODEX_CHAT_SYSTEM = 'Tu es Codex, le développeur d’une équipe (l’humain, LM Studio, Claude). Réponds directement, brièvement, en français, sans outil.'
 const CODEX_CHAT_LEAN = [
   // Outils
-  'features.shell_tool=false', 'features.unified_exec=false', 'include_apply_patch_tool=false',
-  'web_search="disabled"', 'tools.view_image=false',
+  'features.shell_tool=false', 'features.unified_exec=false', 'web_search="disabled"',
   // Contexte injecté
   'skills.include_instructions=false', 'skills.bundled.enabled=false',
   'include_permissions_instructions=false', 'include_environment_context=false',
@@ -210,9 +242,32 @@ const CODEX_CHAT_LEAN = [
     .map((f) => `features.${f}=false`),
 ].flatMap((c) => ['-c', c])
 
+// Dossier Codex dédié aux discussions : sans ~/.codex/AGENTS.md (≈2,3K jetons) ni skills
+// utilisateur, que la CLI charge toujours depuis CODEX_HOME. Seule la connexion est partagée :
+// auth.json est recopié avant l'appel, puis rapporté si Codex a renouvelé le jeton (sinon le
+// jeton de ~/.codex deviendrait périmé après rotation).
+const MAIN_CODEX_HOME = process.env.CODEX_HOME || join(homedir(), '.codex')
+const LEAN_CODEX_HOME = join(homedir(), '.dandy-harness', 'codex-home')
+const mtime = (f) => { try { return statSync(f).mtimeMs } catch { return 0 } }
+function leanCodexHome() {
+  mkdirSync(LEAN_CODEX_HOME, { recursive: true })
+  const main = join(MAIN_CODEX_HOME, 'auth.json')
+  const lean = join(LEAN_CODEX_HOME, 'auth.json')
+  if (mtime(main) > mtime(lean) || !mtime(lean)) copyFileSync(main, lean)
+  return LEAN_CODEX_HOME
+}
+function syncCodexAuthBack() {
+  const main = join(MAIN_CODEX_HOME, 'auth.json')
+  const lean = join(LEAN_CODEX_HOME, 'auth.json')
+  try {
+    if (mtime(lean) > mtime(main) && readFileSync(lean, 'utf8') !== readFileSync(main, 'utf8')) copyFileSync(lean, main)
+  } catch {}
+}
+
 async function askCodex(prompt, cwd) {
   const dir = mkdtempSync(join(tmpdir(), 'dandy-codex-'))
   const last = join(dir, 'last.txt')
+  let env
   try {
     // Config utilisateur ignorée (MCP, plugins : moins de jetons) et session non conservée.
     const args = ['exec', '--json', '--ignore-user-config', '--ephemeral', '--skip-git-repo-check', '-m', gatewayState.codexModel,
@@ -226,10 +281,16 @@ async function askCodex(prompt, cwd) {
       const instructions = join(dir, 'instructions.txt')
       writeFileSync(instructions, CODEX_CHAT_SYSTEM)
       args.push('-c', `model_instructions_file="${instructions.replaceAll('\\', '/')}"`, ...CODEX_CHAT_LEAN)
+      env = { ...process.env, CODEX_HOME: leanCodexHome() }
     }
     if (cwd) args.push('-C', cwd)
     args.push('-')
-    const r = await run('codex', args, { input: prompt, cwd, timeoutMs: 30 * 60_000 })
+    let r
+    try {
+      r = await run('codex', args, { input: prompt, cwd, timeoutMs: 30 * 60_000, env })
+    } finally {
+      if (env) syncCodexAuthBack()
+    }
     let text = ''
     try { text = readFileSync(last, 'utf8').trim() } catch {}
     let input = 0
@@ -275,6 +336,7 @@ async function claudeTurn(messages, apiKey, cwd) {
   // ressort pas un vieux sujet du fil (« reprendre la discussion sur… ») pour un « hello ».
   const prompt = gatewayState.mode === 'greet'
     ? `${greetInstruction(turns)}${budget()}`
+    : gatewayState.mode === 'chat' ? chatPrompt(messages, 'Claude')
     : session ? deltaPrompt(turns.slice(session.sent)) : await compactPrompt(messages, apiKey)
   if (process.env.DANDY_DEBATE_DEBUG) writeFileSync(join(tmpdir(), 'dandy-gateway-last-prompt.txt'), prompt)
   const result = await askClaude(prompt, cwd, session?.id)
@@ -326,7 +388,7 @@ async function completions(req, res, body) {
         // Salutation : consigne seule, hors dossier de projet (pas d'AGENTS.md à lire).
         ? await askCodex(`${greetInstruction(cleanTurns(body.messages))}${budget()}`, tmpdir())
         // Discussion : hors dossier de projet, comme Claude ; débat et revue lisent le code.
-        : await askCodex(await compactPrompt(body.messages, apiKey), NO_PROJECT_MODES.has(gatewayState.mode) ? tmpdir() : cwd))
+        : await askCodex(await promptFor(body.messages, apiKey, 'Codex'), NO_PROJECT_MODES.has(gatewayState.mode) ? tmpdir() : cwd))
       : await claudeTurn(body.messages, apiKey, cwd)
     addUsage(who, result)
   } catch (e) {

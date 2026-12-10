@@ -39,7 +39,7 @@ LM Studio n'a pas de limite, Claude et Codex en ont. La passerelle n'envoie donc
   (lecture du code seulement pendant un débat, `git diff` pendant une revue).
 
 Mesuré : environ 42 500 jetons d'entrée par réponse de Claude avant, environ 1 500 après.
-En mode groupe, Claude puis Codex répondent à une salutation en une phrase chacun (≈1,5K jetons pour Claude, ≈5,8K d'entrée pour Codex). En discussion, `codex exec` tourne avec une consigne courte, sans outils et sans le contexte qu'il injecte d'office (liste des skills, MCP/apps, multi-agent, environnement, permissions) : ≈20K → ≈5,8K jetons d'entrée par appel. Reste surtout le `~/.codex/AGENTS.md` global (≈2,3K), que la CLI charge toujours, sans lancer d'échange argumenté.
+En mode groupe, Claude puis Codex répondent à une salutation en une phrase chacun. En discussion, chaque agent ne reçoit que le dernier message de l'humain, le dernier message de chacun des autres agents et sa consigne : ni historique, ni résumé. `codex exec` y tourne avec une consigne courte, sans outils ni contexte injecté (skills, MCP/apps, environnement, permissions), et avec un `CODEX_HOME` dédié (`~/.dandy-harness/codex-home`) qui évite `~/.codex/AGENTS.md` ; seul `auth.json` y est recopié, et rapporté si Codex renouvelle le jeton. Mesuré pour une salutation : Codex ≈20K → ≈3,7K jetons d'entrée, Claude ≈1,2K (dont ≈0,9K fixes de `claude -p`).
 Le compteur « Claude · Codex » à droite des boutons totalise les jetons depuis le lancement.
 
 ## Installation dans le profil `data/profiles/web`
