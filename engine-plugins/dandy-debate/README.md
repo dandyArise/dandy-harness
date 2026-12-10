@@ -6,7 +6,7 @@ Le PO (le modèle choisi dans la séance, par exemple Qwen via LM Studio) et l'a
 Dans l'app, tout se fait sans taper de commande (script `src/debate-ui.js`) :
 
 - **Débattre**, au-dessus du champ de saisie, lance un débat sur le texte saisi.
-- **Tous** (actif par défaut) : le modèle de la séance répond, Codex donne son avis de développeur en deux ou trois phrases (seulement si tu le nommes : « @codex » ou « codex »), Claude objecte, le modèle de la séance révise, Claude clôt par une décision. Aucun rôle n'est imposé : tu les attribues dans ton message si tu veux. Les réponses restent courtes (quelques phrases). Le dernier agent à parler clôt la discussion ; sous la clôture, des boutons permettent de continuer, ou de faire conclure par Claude ou Codex (prompt de dev ou avis final). En commande : `/groupe continuer`, `/groupe clore claude|codex dev|avis`.
+- **Tous** (actif par défaut) : le modèle de la séance répond, Codex donne son avis de développeur en deux ou trois phrases, Claude objecte, le modèle de la séance révise, Claude clôt par une décision. Aucun rôle n'est imposé : tu les attribues dans ton message si tu veux. Les réponses restent courtes (quelques phrases). Le dernier agent à parler clôt la discussion ; sous la clôture, des boutons permettent de continuer, ou de faire conclure par Claude ou Codex (prompt de dev ou avis final). En commande : `/groupe continuer`, `/groupe clore claude|codex dev|avis`.
   Sans l'interrupteur, Codex et Claude répondent quand tu t'adresses à tous (« à tous », « @claude », « @codex »).
 - **Stop** arrête un débat en cours.
 - Sous la spec du PO, **Valider la spec** et **Relancer le débat**.
@@ -39,7 +39,7 @@ LM Studio n'a pas de limite, Claude et Codex en ont. La passerelle n'envoie donc
   (lecture du code seulement pendant un débat, `git diff` pendant une revue).
 
 Mesuré : environ 42 500 jetons d'entrée par réponse de Claude avant, environ 1 500 après.
-En mode groupe, Claude répond à une salutation en une phrase (≈1,5K jetons) ; Codex aussi, mais seulement si tu le nommes. En discussion, Codex tourne avec une consigne système courte et sans outils : ≈10K jetons d'entrée par appel au lieu de ≈16K (le reste est fixe côté `codex exec`), sans lancer d'échange argumenté.
+En mode groupe, Claude puis Codex répondent à une salutation en une phrase chacun (≈1,5K jetons pour Claude, ≈5,8K d'entrée pour Codex). En discussion, `codex exec` tourne avec une consigne courte, sans outils et sans le contexte qu'il injecte d'office (liste des skills, MCP/apps, multi-agent, environnement, permissions) : ≈20K → ≈5,8K jetons d'entrée par appel. Reste surtout le `~/.codex/AGENTS.md` global (≈2,3K), que la CLI charge toujours, sans lancer d'échange argumenté.
 Le compteur « Claude · Codex » à droite des boutons totalise les jetons depuis le lancement.
 
 ## Installation dans le profil `data/profiles/web`

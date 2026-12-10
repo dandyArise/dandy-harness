@@ -197,8 +197,18 @@ async function askClaude(prompt, cwd, resumeId) {
 }
 
 const CODEX_CHAT_SYSTEM = 'Tu es Codex, le développeur d’une équipe (l’humain, LM Studio, Claude). Réponds directement, brièvement, en français, sans outil.'
-const CODEX_NO_TOOLS = ['features.shell_tool=false', 'web_search="disabled"', 'features.apply_patch_freeform=false',
-  'include_apply_patch_tool=false', 'features.unified_exec=false', 'tools.view_image=false'].flatMap((c) => ['-c', c])
+const CODEX_CHAT_LEAN = [
+  // Outils
+  'features.shell_tool=false', 'features.unified_exec=false', 'include_apply_patch_tool=false',
+  'web_search="disabled"', 'tools.view_image=false',
+  // Contexte injecté
+  'skills.include_instructions=false', 'skills.bundled.enabled=false',
+  'include_permissions_instructions=false', 'include_environment_context=false',
+  'include_apps_instructions=false', 'include_collaboration_mode_instructions=false',
+  ...['multi_agent', 'memories', 'apps', 'plugins', 'image_generation', 'goals', 'skill_search', 'browser_use',
+    'computer_use', 'tool_suggest', 'remote_plugin', 'in_app_browser', 'sleep_tool', 'code_mode_host', 'hooks']
+    .map((f) => `features.${f}=false`),
+].flatMap((c) => ['-c', c])
 
 async function askCodex(prompt, cwd) {
   const dir = mkdtempSync(join(tmpdir(), 'dandy-codex-'))
@@ -209,11 +219,13 @@ async function askCodex(prompt, cwd) {
       '--sandbox', gatewayState.codexSandbox, '--output-last-message', last,
       // Sans config utilisateur, l'effort réglé dans config.toml ne s'applique plus.
       '-c', `model_reasoning_effort="${process.env.DANDY_CODEX_EFFORT || 'low'}"`]
-    // Discussion : consigne système courte et sans outils (≈16K → ≈10K jetons d'entrée).
+    // Discussion : codex exec injecte d'office ≈15K jetons de contexte (consigne système,
+    // liste des skills, outils, MCP/apps, multi-agent, environnement). On ne garde qu'une
+    // consigne courte, sans outils ni contexte injecté. Débat et revue gardent tout.
     if (NO_PROJECT_MODES.has(gatewayState.mode)) {
       const instructions = join(dir, 'instructions.txt')
       writeFileSync(instructions, CODEX_CHAT_SYSTEM)
-      args.push('-c', `model_instructions_file="${instructions.replaceAll('\\', '/')}"`, ...CODEX_NO_TOOLS)
+      args.push('-c', `model_instructions_file="${instructions.replaceAll('\\', '/')}"`, ...CODEX_CHAT_LEAN)
     }
     if (cwd) args.push('-C', cwd)
     args.push('-')
