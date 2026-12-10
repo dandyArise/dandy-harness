@@ -32,7 +32,7 @@ export const gatewayState = {
   cwd: undefined,
   /** chat : aucun outil ; debate : lecture du code ; review : lecture + git diff. */
   mode: 'chat',
-  codexModel: process.env.DANDY_CODEX_MODEL || 'gpt-6.1-terra',
+  codexModel: process.env.DANDY_CODEX_MODEL || 'gpt-6-luna',
   codexSandbox: 'read-only',
   /** Interrupteur « Tous » (mode groupe), lu par l'app. */
   groupOn: true,
@@ -200,8 +200,11 @@ async function askCodex(prompt, cwd) {
   const dir = mkdtempSync(join(tmpdir(), 'dandy-codex-'))
   const last = join(dir, 'last.txt')
   try {
-    const args = ['exec', '--json', '--skip-git-repo-check', '-m', gatewayState.codexModel,
-      '--sandbox', gatewayState.codexSandbox, '--output-last-message', last]
+    // Config utilisateur ignorée (MCP, plugins : moins de jetons) et session non conservée.
+    const args = ['exec', '--json', '--ignore-user-config', '--ephemeral', '--skip-git-repo-check', '-m', gatewayState.codexModel,
+      '--sandbox', gatewayState.codexSandbox, '--output-last-message', last,
+      // Sans config utilisateur, l'effort réglé dans config.toml ne s'applique plus.
+      '-c', `model_reasoning_effort="${process.env.DANDY_CODEX_EFFORT || 'low'}"`]
     if (cwd) args.push('-C', cwd)
     args.push('-')
     const r = await run('codex', args, { input: prompt, cwd, timeoutMs: 30 * 60_000 })
@@ -297,7 +300,11 @@ async function completions(req, res, body) {
   let result
   try {
     result = who === 'codex'
-      ? await askCodex(await compactPrompt(body.messages, apiKey), cwd)
+      ? (gatewayState.mode === 'greet'
+        // Salutation : consigne seule, hors dossier de projet (pas d'AGENTS.md à lire).
+        ? await askCodex(`${greetInstruction(cleanTurns(body.messages))}${budget()}`, tmpdir())
+        // Discussion : hors dossier de projet, comme Claude ; débat et revue lisent le code.
+        : await askCodex(await compactPrompt(body.messages, apiKey), NO_PROJECT_MODES.has(gatewayState.mode) ? tmpdir() : cwd))
       : await claudeTurn(body.messages, apiKey, cwd)
     addUsage(who, result)
   } catch (e) {

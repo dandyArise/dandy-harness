@@ -6,8 +6,8 @@ Le PO (le modèle choisi dans la séance, par exemple Qwen via LM Studio) et l'a
 Dans l'app, tout se fait sans taper de commande (script `src/debate-ui.js`) :
 
 - **Débattre**, au-dessus du champ de saisie, lance un débat sur le texte saisi.
-- **Tous** (actif par défaut) : le modèle de la séance répond, Claude objecte, le modèle de la séance conclut par une décision. Aucun rôle n'est imposé : tu les attribues dans ton message si tu veux. Les réponses restent courtes (quelques phrases). Le dernier agent à parler clôt la discussion ; sous la clôture, des boutons permettent de continuer, ou de faire conclure par Claude ou Codex (prompt de dev ou avis final). En commande : `/groupe continuer`, `/groupe clore claude|codex dev|avis`.
-  Sans l'interrupteur, Claude répond quand tu t'adresses à tous (« à tous », « @claude »).
+- **Tous** (actif par défaut) : le modèle de la séance répond, Codex donne son avis de développeur en deux ou trois phrases, Claude objecte, le modèle de la séance révise, Claude clôt par une décision. Aucun rôle n'est imposé : tu les attribues dans ton message si tu veux. Les réponses restent courtes (quelques phrases). Le dernier agent à parler clôt la discussion ; sous la clôture, des boutons permettent de continuer, ou de faire conclure par Claude ou Codex (prompt de dev ou avis final). En commande : `/groupe continuer`, `/groupe clore claude|codex dev|avis`.
+  Sans l'interrupteur, Codex et Claude répondent quand tu t'adresses à tous (« à tous », « @claude », « @codex »).
 - **Stop** arrête un débat en cours.
 - Sous la spec du PO, **Valider la spec** et **Relancer le débat**.
 - Les consignes internes du débat sont repliées en une ligne (« Débat · tour 1/3 · PO »).
@@ -26,7 +26,7 @@ Claude et Codex passent par une passerelle locale compatible OpenAI (`gateway.js
 `127.0.0.1:18701`, port modifiable par `DANDY_DEBATE_PORT`) qui appelle `claude -p` et
 `codex exec`. Les réponses portent donc la source `claude-cli/claude` ou `codex-cli/codex`.
 Codex tourne en `read-only`, sauf pendant `/debat valider` où il passe en `workspace-write`.
-Le modèle Codex se règle avec `DANDY_CODEX_MODEL` (défaut `gpt-6.1-terra`).
+Le modèle Codex se règle avec `DANDY_CODEX_MODEL` (défaut `gpt-6-luna`), l'effort avec `DANDY_CODEX_EFFORT` (défaut `low`). En discussion, Codex tourne hors du dossier de projet, comme Claude.
 
 ## Économie de jetons
 
@@ -39,7 +39,7 @@ LM Studio n'a pas de limite, Claude et Codex en ont. La passerelle n'envoie donc
   (lecture du code seulement pendant un débat, `git diff` pendant une revue).
 
 Mesuré : environ 42 500 jetons d'entrée par réponse de Claude avant, environ 1 500 après.
-En mode groupe, Claude répond à une salutation en une phrase (≈1,5K jetons), sans lancer d'échange argumenté.
+En mode groupe, Claude puis Codex répondent à une salutation en une phrase chacun (≈1,5K jetons pour Claude, ≈16K d'entrée pour Codex, son prompt système étant incompressible), sans lancer d'échange argumenté.
 Le compteur « Claude · Codex » à droite des boutons totalise les jetons depuis le lancement.
 
 ## Installation dans le profil `data/profiles/web`

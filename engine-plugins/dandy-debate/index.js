@@ -138,7 +138,7 @@ function saveGroup() {
   } catch {}
 }
 const handled = new Map() // agent.id -> id du dernier message humain traité
-const TO_ALL = /(^|[\s,;:!?.])(@?tous|@?tout le monde|@all|@everyone|@claude|claude|entre vous|vous deux|débattez|discutez)([\s,;:!?.]|$)/i
+const TO_ALL = /(^|[\s,;:!?.])(@?tous|@?tout le monde|@all|@everyone|@claude|claude|@codex|codex|entre vous|vous deux|débattez|discutez)([\s,;:!?.]|$)/i
 
 function textOf(message) {
   return (message?.content ?? []).filter((b) => b?.type === 'text').map((b) => b.text).join('\n')
@@ -176,14 +176,20 @@ const GROUP_ARGUE = 'Sois bref : quelques phrases, avec une raison concrète par
 const CLOSE = 'Clos la discussion toi-même, en quelques lignes : **Décision** (la position commune, ou ta recommandation en signalant que l’humain doit trancher), **Pourquoi** (une ou deux phrases), **Reste ouvert** (seulement s’il reste un désaccord), **Prochaine étape** (une action concrète).'
 async function runGroup(agent, state, lead, question) {
   const topic = `Question de l’humain : « ${question} ».`
+  // 0. Codex : regard de développeur, une seule intervention courte (quota limité).
+  await speak(agent, DEVELOPER,
+    `[Groupe · Codex]
+Tu es Codex, le développeur de l’équipe, dans une discussion avec l’humain, LM Studio et Claude. ${GROUP_ROLES} ${topic} LM Studio a répondu ci-dessus.
+Donne ton point de vue de développeur en deux ou trois phrases : ce qui est faisable, ce qui coince, ce que tu ferais. Ne répète pas LM Studio. N’appelle aucun outil. Ne conclus pas : Claude prend la suite.`, 'chat')
+  if (state.stop) return
   // 1. Claude : reformulation fidèle, accords, objection principale, alternative.
   //    D'accord sans réserve : il clôt lui-même.
   const objection = await speak(agent, ARCHITECT,
-    `[Groupe · Claude · objections]\nTu es Claude, dans une discussion avec l’humain et LM Studio. ${GROUP_ROLES} ${topic} LM Studio a donné sa position ci-dessus.\nRésume-la en une phrase, sous sa forme la plus solide, dis sur quoi tu es d’accord, puis ton objection principale (ou ce qui manque) et ton alternative. Si la question est ambiguë ou sensible et qu’aucun cadre n’est posé, propose-le. ${GROUP_ARGUE}\nSi tu es d’accord sans réserve, ne fais pas d’objection : ${CLOSE} Termine alors par une ligne contenant uniquement : ACCORD`, 'chat')
+    `[Groupe · Claude · objections]\nTu es Claude, dans une discussion avec l’humain, LM Studio et Codex. ${GROUP_ROLES} ${topic} LM Studio a donné sa position, puis Codex son avis de développeur, ci-dessus.\nRésume-la en une phrase, sous sa forme la plus solide, dis sur quoi tu es d’accord, puis ton objection principale (ou ce qui manque) et ton alternative. Si la question est ambiguë ou sensible et qu’aucun cadre n’est posé, propose-le. ${GROUP_ARGUE}\nSi tu es d’accord sans réserve, ne fais pas d’objection : ${CLOSE} Termine alors par une ligne contenant uniquement : ACCORD`, 'chat')
   if (state.stop || agreed(objection)) return
   // 2. LM Studio : concède, défend, position révisée.
   await speak(agent, lead,
-    `[Groupe · LM Studio · réponse]\n${topic} ${GROUP_ROLES} Réponds aux objections de Claude : concède ce qui est juste, défends le reste, puis donne ta position révisée. ${GROUP_FRAME} ${GROUP_ARGUE}\nNe conclus pas : Claude clôt la discussion juste après toi.`)
+    `[Groupe · LM Studio · réponse]\n${topic} ${GROUP_ROLES} Réponds aux objections de Claude (et à Codex si utile) : concède ce qui est juste, défends le reste, puis donne ta position révisée. ${GROUP_FRAME} ${GROUP_ARGUE}\nNe conclus pas : Claude clôt la discussion juste après toi.`)
   if (state.stop) return
   // 3. Claude a le dernier mot et clôt : autant d'interventions pour chacun (LM Studio
   //    a répondu à l'humain puis à Claude ; Claude objecte puis clôt).
@@ -239,9 +245,15 @@ function maybeGroupReply(agent) {
   // Salutation, remerciement… : Claude répond aussi, mais en une phrase (≈1,5K jetons),
   // sans lancer d'échange argumenté.
   if (isSmallTalk(text)) {
-    launch(agent, state, () => speak(agent, ARCHITECT,
-      `[Groupe · Claude]
-Tu es Claude. L’humain a écrit : « ${text} ». LM Studio a déjà répondu. Réponds à ton tour en une seule phrase courte, sans répéter sa réponse.`, 'greet'))
+    launch(agent, state, async () => {
+      await speak(agent, ARCHITECT,
+        `[Groupe · Claude]
+Tu es Claude. L’humain a écrit : « ${text} ». LM Studio a déjà répondu. Réponds à ton tour en une seule phrase courte, sans répéter sa réponse.`, 'greet')
+      if (state.stop) return
+      await speak(agent, DEVELOPER,
+        `[Groupe · Codex]
+Tu es Codex. L’humain a écrit : « ${text} ». LM Studio et Claude ont déjà répondu. Réponds à ton tour en une seule phrase courte, sans répéter leurs réponses.`, 'greet')
+    })
     return
   }
   launch(agent, state, () => runGroup(agent, state, { provider: lead.provider, model: lead.model }, text))
@@ -254,8 +266,8 @@ function toggleGroup(agent, arg) {
   gatewayState.groupOn = wanted
   saveGroup()
   return { kind: 'success', text: wanted
-    ? 'Mode groupe activé : Claude répondra après le modèle de la séance à chacun de tes messages. /groupe off pour l’arrêter.'
-    : 'Mode groupe désactivé : Claude ne répond que si tu t’adresses à tous (« à tous », « @claude »).' }
+    ? 'Mode groupe activé : Codex puis Claude répondront après le modèle de la séance à chacun de tes messages. /groupe off pour l’arrêter.'
+    : 'Mode groupe désactivé : Codex et Claude ne répondent que si tu t’adresses à tous (« à tous », « @claude », « @codex »).' }
 }
 
 function handle(invocation) {
