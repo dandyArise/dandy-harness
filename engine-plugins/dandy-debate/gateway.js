@@ -347,6 +347,9 @@ async function askCodex(prompt, cwd) {
       // utilisateur (choix de l'humain). L'implémentation (/debat valider) les garde.
       env = { ...process.env, CODEX_HOME: leanCodexHome() }
     }
+    // Sans config utilisateur, le bac à sable Windows de ~/.codex/config.toml ne s'applique
+    // plus et toute écriture est refusée (« blocked by policy »).
+    if (process.platform === 'win32' && gatewayState.codexSandbox !== 'read-only') args.push('-c', `windows.sandbox="${process.env.DANDY_CODEX_WIN_SANDBOX || 'elevated'}"`)
     if (cwd) args.push('-C', cwd)
     args.push('-')
     let r
@@ -388,6 +391,10 @@ const AUTO = process.env.DANDY_AUTO_CONTINUE !== '0'
 const AUTO_MAX_TASKS = Number(process.env.DANDY_AUTO_MAX_TASKS || 8)
 const AUTO_TOKEN_BUDGET = Number(process.env.DANDY_AUTO_TOKEN_BUDGET || 60000)
 const AUTO_WORDS = Number(process.env.DANDY_AUTO_WORDS || 250)
+const AUTO_RESULTS = 8 // résultats précédents repris dans la consigne d'une tâche
+// Tâche qui produit un fichier (rapport .md, export PDF…) : Codex, le développeur, la fait
+// dans le dossier de la séance, avec le droit d'écrire.
+const FILE_TASK = /\.(md|txt|csv|json|pdf|html|docx|xlsx|py|js|ts)\b|fichier|workspace|dossier|export|enregistr|pandoc/i
 const PLAN_CALL = 'call_dhp_' // arbre créé par Claude ou Codex
 const WORK_CALL = 'call_dhw_' // étape de l'enchaînement
 const PAUSE_CALL = 'call_dhs_' // suspension demandée depuis la Chronologie
@@ -451,6 +458,25 @@ function workState(messages) {
   return { start, tree, leaves, steps, results, human: start >= 0 ? textOf(list[start].content).trim() : '' }
 }
 
+/** Résultats des tâches déjà faites dans toute la séance (tous arbres), du plus ancien au
+ * plus récent : un arbre de synthèse a besoin des livrables d'un arbre précédent. */
+function pastResults(messages) {
+  const titles = new Map()
+  const out = []
+  for (const m of messages || []) {
+    for (const c of m.role === 'assistant' ? m.tool_calls || [] : []) {
+      if (c.function?.name !== 'timeline_tasks') continue
+      let args
+      try { args = JSON.parse(c.function.arguments || '{}') } catch { continue }
+      for (const p of args.tasks || []) {
+        if (p?.title) titles.set(p.id, p.title)
+        if (c.id?.startsWith(WORK_CALL) && p?.status === 'done' && p.details) out.push({ title: titles.get(p.id) ?? p.id, text: p.details })
+      }
+    }
+  }
+  return out
+}
+
 /** Dernière vraie demande de l'humain (hors consignes du plugin et de la Chronologie). */
 function humanRequest(messages) {
   const turns = cleanTurns(messages)
@@ -461,15 +487,15 @@ function humanRequest(messages) {
   return ''
 }
 
-function taskPrompt(ws, task, request, self) {
+function taskPrompt(ws, task, request, self, messages, files) {
   const mark = { done: '✓', active: '▶', blocked: '⛔', paused: '⏸', pending: '○' }
   const parts = []
   if (request) parts.push(`### DEMANDE DE L'HUMAIN\n${clip(request, RECENT_MAX_CHARS)}`)
   parts.push(`### ARBRE DE TÂCHES${ws.tree.title ? ` « ${ws.tree.title} »` : ''}\n${ws.tree.description ? `${ws.tree.description}\n` : ''}${
     ws.leaves.map((t) => `${mark[t.status] ?? '○'} ${t.title}${t.note && t.status === 'done' ? ` — ${clip(t.note, 200)}` : ''}`).join('\n')}`)
-  const previous = ws.results.slice(-2)
-  if (previous.length) parts.push(`### RÉSULTATS DES TÂCHES PRÉCÉDENTES (extraits)\n${previous.map((r) => clip(r, 1500)).join('\n\n')}`)
-  parts.push(`### CONSIGNE\nTu es ${self}. Réalise maintenant la tâche « ${task.title} »${task.description ? ` (${task.description})` : ''}, et seulement celle-là. Donne directement le résultat, concret et vérifiable, en signalant ce qui est incertain. Si tu ne peux pas avancer sans une décision ou une information de l'humain, réponds par une seule ligne : BESOIN HUMAIN : <ta question>.\n(Longueur : ${AUTO_WORDS} mots au plus.)`)
+  const previous = pastResults(messages).slice(-AUTO_RESULTS)
+  if (previous.length) parts.push(`### RÉSULTATS DES TÂCHES DÉJÀ FAITES (extraits)\n${previous.map((r) => `#### ${r.title}\n${clip(r.text, 1200)}`).join('\n\n')}`)
+  parts.push(`### CONSIGNE\nTu es ${self}. Réalise maintenant la tâche « ${task.title} »${task.description ? ` (${task.description})` : ''}, et seulement celle-là.${files ? ' Crée ou modifie les fichiers demandés dans le dossier courant, puis indique leurs chemins.' : ''} Donne directement le résultat, concret et vérifiable, en signalant ce qui est incertain. Si tu ne peux pas avancer sans une décision ou une information de l'humain, réponds par une seule ligne : BESOIN HUMAIN : <ta question>.\n(Longueur : ${AUTO_WORDS} mots au plus.)`)
   return parts.join('\n\n')
 }
 
@@ -482,7 +508,7 @@ async function workStep(body, who, { resume = false } = {}) {
   const last = ws.steps.at(-1)
   if (last?.status === 'blocked') return finish(`⏸ En attente de ta réponse : ${last.note}`)
   if (gatewayState.autoStop) { gatewayState.autoStop = false; return finish('⏹ Enchaînement arrêté à ta demande. « Demander la reprise » pour continuer.') }
-  const eligible = ws.leaves.filter((t) => t.status === 'active' || t.status === 'pending' || (resume && t.status === 'paused'))
+  const eligible = ws.leaves.filter((t) => t.status === 'active' || t.status === 'pending' || (resume && (t.status === 'paused' || t.status === 'blocked')))
   if (!eligible.length) {
     const done = ws.leaves.filter((t) => t.status === 'done').length
     return finish(ws.leaves.length
@@ -500,15 +526,28 @@ async function workStep(body, who, { resume = false } = {}) {
   // Mode « Tous » : Claude et Codex se partagent l'arbre, une tâche sur deux (le modèle de
   // la séance prend la première). Sinon, le modèle de la séance fait tout.
   const other = who === 'codex' ? 'claude' : 'codex'
-  const worker = gatewayState.groupOn && ws.leaves.indexOf(task) % 2 === 1 ? other : who
+  const files = FILE_TASK.test(`${task.title} ${task.description ?? ''}`)
+  const worker = files ? 'codex' : gatewayState.groupOn && ws.leaves.indexOf(task) % 2 === 1 ? other : who
   const self = worker === 'codex' ? 'Codex' : 'Claude'
   if (task.status !== 'active') {
     return { ...finish(`▶ ${self} · ${task.title}`), toolCalls: [toolCall(WORK_CALL, 'timeline_tasks', { tasks: [{ id: task.id, status: 'active', note: `${self} commence cette tâche.` }] })] }
   }
-  gatewayState.mode = 'chat'
   toolHint = ''
-  const prompt = taskPrompt(ws, task, humanRequest(body.messages), self)
-  const result = worker === 'codex' ? await askCodex(prompt, tmpdir()) : await askClaude(prompt, undefined)
+  const prompt = taskPrompt(ws, task, humanRequest(body.messages), self, body.messages, files)
+  let result
+  if (files) {
+    gatewayState.mode = 'debate'
+    gatewayState.codexSandbox = 'workspace-write'
+    // Dossier Codex principal : le bac à sable Windows « elevated » y est installé (secrets,
+    // SID) et ne peut pas l'être sans élévation dans le dossier allégé.
+    try { result = await askCodex(prompt, gatewayState.cwd) } finally {
+      gatewayState.codexSandbox = 'read-only'
+      gatewayState.mode = 'chat'
+    }
+  } else {
+    gatewayState.mode = 'chat'
+    result = worker === 'codex' ? await askCodex(prompt, tmpdir()) : await askClaude(prompt, undefined)
+  }
   addUsage(worker, result)
   // Le badge du message est celui du modèle de la séance : le texte nomme l'agent qui a travaillé.
   autoSpent.set(key, spent + result.input + result.output)

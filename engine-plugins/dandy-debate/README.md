@@ -138,6 +138,8 @@ Pour coder, choisir Mode standard ou Mode Claudex dans le sélecteur de mode.
 
 **Enchaînement automatique.** Une fois l'arbre créé, la passerelle fait réaliser les tâches une par une, dans le même tour. En mode « Tous », Claude et Codex se partagent l'arbre, une tâche sur deux (le modèle de la séance prend la première) ; sinon le modèle de la séance fait tout : elle passe la tâche en « active » (sans jeton), envoie au CLI la demande de l'humain, l'arbre et les deux derniers résultats, puis passe la tâche en « done » avec une note et le détail. Le panneau Chronologie suit à chaque étape. L'enchaînement s'arrête quand :
 
+Chaque tâche reçoit les résultats des tâches déjà faites dans la séance (8 au plus, tous arbres confondus) : un arbre de synthèse dispose des livrables du précédent. Une tâche qui produit un fichier (`.md`, export PDF, « workspace »…) revient à Codex, qui l'écrit dans le dossier de la séance avec le droit d'écriture (≈30K jetons, contre ≈2K pour une tâche sans fichier). Sous Windows, la passerelle réactive le bac à sable `elevated` de `~/.codex/config.toml`, sinon Codex refuse toute écriture (« blocked by policy ») ; cela vaut aussi pour `/debat valider`.
+
 - l'arbre est terminé ;
 - une tâche attend l'humain (le modèle répond `BESOIN HUMAIN : …`, la tâche passe en « blocked ») ;
 - une limite est atteinte : `DANDY_AUTO_MAX_TASKS` (8 tâches par tour) ou `DANDY_AUTO_TOKEN_BUDGET` (60 000 jetons) ;

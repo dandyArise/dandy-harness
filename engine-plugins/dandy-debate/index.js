@@ -391,6 +391,8 @@ export function apply(ctx) {
     handler: (invocation) => toggleGroup(invocation.agent, invocation.rawInput.trim()),
   })
   ctx.on('agent/status', ({ agent, status }) => {
+    // Dossier de la séance : les tâches qui écrivent un fichier (Codex) travaillent dedans.
+    if (status === 'running') { gatewayState.cwd = cwdOf(agent) ?? gatewayState.cwd; return }
     if (status !== 'idle') return
     // Laisse le moteur finir d'écrire le tour avant de lire la séance.
     setTimeout(() => {
