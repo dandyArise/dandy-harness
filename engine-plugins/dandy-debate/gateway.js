@@ -157,7 +157,7 @@ const TIMELINE_TOOLS = ['timeline_tree', 'timeline_tasks']
 let toolHint = ''
 const TOOL_HINT = `
 
-(Outil facultatif) Si la demande est un travail en plusieurs étapes, planifie-le dans la Chronologie : écris, au début de ta réponse, une ligne par appel, puis ta réponse normale.
+(Chronologie) Si la demande est un travail en plusieurs étapes, planifie-le dans la Chronologie : écris, au début de ta réponse, une ligne par appel, puis ta réponse normale. Compte comme travail en plusieurs étapes toute demande d'étude, d'analyse, de recherche, de comparaison, de rapport, de plan ou de livrable, même formulée en une phrase ; seule une question simple, une salutation ou une précision sur l'échange en cours n'en est pas un. S'il existe déjà un arbre pour ce sujet, n'en crée pas un autre.
 TOOL timeline_tree {"action":"start","title":"objectif en 2 à 5 mots","description":"but, 300 caractères max"}
 TOOL timeline_tasks {"tasks":[{"id":"etape-1","title":"…"},{"id":"etape-2","title":"…"}]}
 Pas d'« id » dans timeline_tree : l'app le crée. Les tâches seront ensuite réalisées une à une automatiquement : après les lignes TOOL, présente seulement le plan en une ou deux phrases. Pour une question simple, n'écris aucune ligne TOOL.`
@@ -679,6 +679,10 @@ async function completions(req, res, body) {
   }
   const offered = new Set((body.tools || []).map((t) => t?.function?.name))
   toolHint = gatewayState.mode === 'chat' && TIMELINE_TOOLS.every((n) => offered.has(n)) ? TOOL_HINT : ''
+  const current = toolHint ? planOf(body.messages)?.trees?.find((t) => t.id === planOf(body.messages).selectedTree) : undefined
+  if (current) toolHint += `\nArbre existant : « ${current.title} »${current.unfinished ? ` (${current.unfinished} tâches ouvertes)` : ' (terminé)'}.`
+  // Diagnostic léger (aucun contenu) : outils proposés par le moteur et mode retenu.
+  try { writeFileSync(join(tmpdir(), 'dandy-gateway-tools.txt'), `${new Date().toISOString()} who=${who} mode=${gatewayState.mode} hint=${Boolean(toolHint)} last=${lastTurn?.role}:${JSON.stringify((lastTurn?.text ?? '').slice(0, 60))}\ntools=${[...offered].join(',')}\n`) } catch {}
   let result
   try {
     result = who === 'codex'
