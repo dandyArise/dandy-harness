@@ -265,9 +265,6 @@ function maybeGroupReply(agent) {
   // Salutation, remerciement… : Claude répond aussi, mais en une phrase (≈1,5K jetons),
   // sans lancer d'échange argumenté.
   if (isSmallTalk(text)) {
-    // Sans modèle local, Claude et Codex coûtent ≈1,3K et ≈2,1K jetons par appel :
-    // le modèle choisi répond seul aux salutations, l'autre garde son tour pour les vraies questions.
-    if (name !== 'LM Studio') return
     launch(agent, state, async () => {
       if (name !== 'Claude') {
         await speak(agent, ARCHITECT,

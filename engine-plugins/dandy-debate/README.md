@@ -7,7 +7,7 @@ Dans l'app, tout se fait sans taper de commande (script `src/debate-ui.js`) :
 
 - **Débattre**, au-dessus du champ de saisie, lance un débat sur le texte saisi.
 - **Tous** (actif par défaut) : le modèle de la séance répond, Codex donne son avis de développeur en deux ou trois phrases, Claude objecte, le modèle de la séance révise, Claude clôt par une décision. Aucun rôle n'est imposé : tu les attribues dans ton message si tu veux. Les réponses restent courtes (quelques phrases). Le dernier agent à parler clôt la discussion ; sous la clôture, des boutons permettent de continuer, ou de faire conclure par Claude ou Codex (prompt de dev ou avis final). En commande : `/groupe continuer`, `/groupe clore claude|codex dev|avis`.
-  Sans modèle local : choisis **Claude Code** ou **Codex** dans le sélecteur de modèle. Ce modèle répond, l'autre agent réagit (accords, objection), puis le premier clôt par une décision. Une salutation ou un message trivial n'appelle que le modèle choisi. Pour `/debat`, le modèle choisi est le PO ; si c'est Claude, Codex devient l'architecte. Les résumés faits par LM Studio sont alors simplement omis.
+  Sans modèle local : choisis **Claude Code** ou **Codex** dans le sélecteur de modèle. Ce modèle répond, l'autre agent réagit (accords, objection), puis le premier clôt par une décision. Pour une salutation, l'autre agent répond en une phrase. Pour `/debat`, le modèle choisi est le PO ; si c'est Claude, Codex devient l'architecte. Les résumés faits par LM Studio sont alors simplement omis.
   Sans l'interrupteur, Codex et Claude répondent quand tu t'adresses à tous (« à tous », « @claude », « @codex »).
 - **Stop** arrête un débat en cours.
 - Sous la spec du PO, **Valider la spec** et **Relancer le débat**.
