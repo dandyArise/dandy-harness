@@ -98,7 +98,7 @@ function cleanTurns(messages) {
     .filter((m) => m.role !== 'system' && m.role !== 'developer')
     .map((m) => ({ role: m.role, text: textOf(m.content).trim() }))
     // Notes du moteur : heure, changement de modèle (« [model changed: … »).
-    .filter((m) => m.text && !/^(Time sampled while preparing turn|\[model changed:|Current Timeline plan|Task progress checkpoint)/.test(m.text))
+    .filter((m) => m.text && !/^(Time sampled while preparing turn|\[model changed:|Current Timeline plan|Task progress checkpoint|<system-reminder>)/.test(m.text))
 }
 
 /** Suite d'une session Claude reprise : seulement les messages arrivés depuis son dernier tour. */
@@ -420,7 +420,7 @@ function planOf(messages) {
   return undefined
 }
 
-const isNote = (text) => /^(Time sampled while preparing turn|\[model changed:|Current Timeline plan|Task progress checkpoint)/.test(text)
+const isNote = (text) => /^(Time sampled while preparing turn|\[model changed:|Current Timeline plan|Task progress checkpoint|<system-reminder>)/.test(text)
 
 /** Arbre courant : état du début du tour, puis appels Timeline émis depuis le début du tour. */
 function workState(messages) {
