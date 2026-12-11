@@ -34,6 +34,8 @@ export const gatewayState = {
   mode: 'chat',
   codexModel: process.env.DANDY_CODEX_MODEL || 'gpt-6-luna',
   codexSandbox: 'read-only',
+  /** Agent qui mène la séance (LM Studio, ou Claude / Codex choisis comme modèle). */
+  lead: 'LM Studio',
   /** Interrupteur « Tous » (mode groupe), lu par l'app. */
   groupOn: true,
   usage: {
@@ -113,7 +115,7 @@ function chatPrompt(messages, self) {
   let start = -1
   for (let i = turns.length - 1; i >= 0; i--) if (turns[i].role === 'user' && !own(turns[i])) { start = i; break }
   const last = new Map() // agent -> dernier texte
-  let speaker = 'LM Studio' // le modèle de la séance répond le premier à l'humain
+  let speaker = gatewayState.lead || 'LM Studio' // le modèle de la séance répond le premier à l'humain
   for (const m of turns.slice(start + 1)) {
     if (own(m)) speaker = speakerOf(m.text) ?? speaker
     else if (m.role === 'assistant') last.set(speaker, m.text)
@@ -381,6 +383,13 @@ async function completions(req, res, body) {
   const apiKey = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '')
   const cwd = gatewayState.cwd
   const who = model.startsWith('codex') ? 'codex' : 'claude'
+  // Claude ou Codex choisi comme modèle de la séance, qui répond directement à l'humain
+  // (sans consigne du plugin) : c'est une discussion, il mène la séance.
+  const lastTurn = cleanTurns(body.messages).at(-1)
+  if (lastTurn?.role === 'user' && !/^\[(Groupe|Débat)/.test(lastTurn.text)) {
+    gatewayState.mode = 'chat'
+    gatewayState.lead = who === 'codex' ? 'Codex' : 'Claude'
+  }
   let result
   try {
     result = who === 'codex'

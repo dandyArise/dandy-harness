@@ -174,7 +174,24 @@ const GROUP_ROLES = 'Aucun rôle n’est imposé : si l’humain t’en a attrib
 const GROUP_ARGUE = 'Sois bref : quelques phrases, avec une raison concrète par point ; développe seulement si c’est vraiment utile. N’appelle aucun outil.'
 // Clôture écrite par le dernier agent qui parle : pas de tour de conclusion en plus.
 const CLOSE = 'Clos la discussion toi-même, en quelques lignes : **Décision** (la position commune, ou ta recommandation en signalant que l’humain doit trancher), **Pourquoi** (une ou deux phrases), **Reste ouvert** (seulement s’il reste un désaccord), **Prochaine étape** (une action concrète).'
+/** Nom de l'agent qui mène la séance : Claude ou Codex s'ils sont choisis comme modèle. */
+const leadName = (lead) => lead?.provider === ARCHITECT.provider ? 'Claude'
+  : lead?.provider === DEVELOPER.provider ? 'Codex' : 'LM Studio'
+
+// Séance menée par Claude ou Codex (sans modèle local) : l'autre réagit, le lead clôt.
+async function runDuo(agent, state, lead, question) {
+  const name = leadName(lead)
+  const [other, otherName] = name === 'Claude' ? [DEVELOPER, 'Codex'] : [ARCHITECT, 'Claude']
+  const topic = `Question de l’humain : « ${question} ».`
+  const reaction = await speak(agent, other,
+    `[Groupe · ${otherName} · objections]\nTu es ${otherName}, dans une discussion avec l’humain et ${name}. ${GROUP_ROLES} ${topic} ${name} a répondu ci-dessus.\nDis sur quoi tu es d’accord, puis ton objection principale (ou ce qui manque) et ton alternative. ${GROUP_ARGUE}\nSi tu es d’accord sans réserve, ne fais pas d’objection : ${CLOSE} Termine alors par une ligne contenant uniquement : ACCORD`, 'chat')
+  if (state.stop || agreed(reaction)) return
+  await speak(agent, lead,
+    `[Groupe · ${name} · clôture]\n${topic} Réponds aux objections de ${otherName} : concède ce qui est juste, défends le reste. Dernière intervention de la discussion. ${CLOSE}`, 'chat')
+}
+
 async function runGroup(agent, state, lead, question) {
+  if (leadName(lead) !== 'LM Studio') return runDuo(agent, state, lead, question)
   const topic = `Question de l’humain : « ${question} ».`
   // 0. Codex : regard de développeur, une seule intervention courte (quota limité).
   await speak(agent, DEVELOPER,
@@ -212,7 +229,7 @@ function groupFollowUp(agent, args) {
   if (action === 'continuer') {
     if (!lead) return { kind: 'error', text: 'Choisis d’abord un modèle dans le sélecteur.' }
     launch(agent, state, async () => {
-      await speak(agent, lead, `[Groupe · LM Studio · suite]\nL’humain veut poursuivre la discussion. Reprends là où elle s’est arrêtée : ce qui reste ouvert, et ta position. ${GROUP_ROLES} ${GROUP_ARGUE}`)
+      await speak(agent, lead, `[Groupe · ${leadName(lead)} · suite]\nL’humain veut poursuivre la discussion. Reprends là où elle s’est arrêtée : ce qui reste ouvert, et ta position. ${GROUP_ROLES} ${GROUP_ARGUE}`)
       if (!state.stop) await runGroup(agent, state, { provider: lead.provider, model: lead.model }, 'poursuivre la discussion ci-dessus')
     })
     return { kind: 'success', text: 'Discussion relancée pour un tour.' }
@@ -233,26 +250,33 @@ function maybeGroupReply(agent) {
   if (!turn || handled.get(agent.id) === turn.message.id) return
   const text = textOf(turn.message).trim()
   if (!text || text.startsWith('/')) return
-  const answered = turn.after.some((m) => m?.role === 'assistant')
-  const claudeAlready = turn.after.some((m) => m?.role === 'assistant' && m?.source?.provider === ARCHITECT.provider)
-  if (!answered || claudeAlready) return
+  const lead = agent.model.current?.()
+  if (!lead) return
+  // Le lead a répondu, et personne d'autre encore (sinon le groupe a déjà parlé).
+  const answers = turn.after.filter((m) => m?.role === 'assistant')
+  const othersAlready = answers.some((m) => m?.source?.provider && m.source.provider !== lead.provider)
+  if (!answers.length || othersAlready) return
   if (!gatewayState.groupOn && !TO_ALL.test(text)) return
   handled.set(agent.id, turn.message.id)
   const state = states.get(agent.id) ?? { running: false, stop: false }
   states.set(agent.id, state)
-  const lead = agent.model.current?.()
-  if (!lead) return
+  const name = leadName(lead)
+  gatewayState.lead = name
   // Salutation, remerciement… : Claude répond aussi, mais en une phrase (≈1,5K jetons),
   // sans lancer d'échange argumenté.
   if (isSmallTalk(text)) {
     launch(agent, state, async () => {
-      await speak(agent, ARCHITECT,
-        `[Groupe · Claude]
-Tu es Claude. L’humain a écrit : « ${text} ». LM Studio a déjà répondu. Réponds à ton tour en une seule phrase courte, sans répéter sa réponse.`, 'greet')
-      if (state.stop) return
-      await speak(agent, DEVELOPER,
-        `[Groupe · Codex]
-Tu es Codex. L’humain a écrit : « ${text} ». LM Studio et Claude ont déjà répondu. Réponds à ton tour en une seule phrase courte, sans répéter leurs réponses.`, 'greet')
+      if (name !== 'Claude') {
+        await speak(agent, ARCHITECT,
+          `[Groupe · Claude]
+Tu es Claude. L’humain a écrit : « ${text} ». ${name} a déjà répondu. Réponds à ton tour en une seule phrase courte, sans répéter sa réponse.`, 'greet')
+        if (state.stop) return
+      }
+      if (name !== 'Codex') {
+        await speak(agent, DEVELOPER,
+          `[Groupe · Codex]
+Tu es Codex. L’humain a écrit : « ${text} ». ${name === 'LM Studio' ? 'LM Studio et Claude ont' : 'Claude a'} déjà répondu. Réponds à ton tour en une seule phrase courte, sans répéter leurs réponses.`, 'greet')
+      }
     })
     return
   }
