@@ -284,6 +284,10 @@ async function askCodex(prompt, cwd) {
       writeFileSync(instructions, CODEX_CHAT_SYSTEM)
       args.push('-c', `model_instructions_file="${instructions.replaceAll('\\', '/')}"`, ...CODEX_CHAT_LEAN)
       env = { ...process.env, CODEX_HOME: leanCodexHome() }
+    } else if (gatewayState.mode === 'debate' && gatewayState.codexSandbox === 'read-only') {
+      // Débat (avis, spec) : outils de lecture gardés, mais sans ~/.codex/AGENTS.md ni skills
+      // utilisateur (choix de l'humain). L'implémentation (/debat valider) les garde.
+      env = { ...process.env, CODEX_HOME: leanCodexHome() }
     }
     if (cwd) args.push('-C', cwd)
     args.push('-')

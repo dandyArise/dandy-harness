@@ -26,7 +26,7 @@ Les commandes restent disponibles en secours :
 Claude et Codex passent par une passerelle locale compatible OpenAI (`gateway.js`,
 `127.0.0.1:18701`, port modifiable par `DANDY_DEBATE_PORT`) qui appelle `claude -p` et
 `codex exec`. Les réponses portent donc la source `claude-cli/claude` ou `codex-cli/codex`.
-Codex tourne en `read-only`, sauf pendant `/debat valider` où il passe en `workspace-write`.
+Codex tourne en `read-only`, sauf pendant `/debat valider` où il passe en `workspace-write`. En débat (avis, spec), Codex garde ses outils de lecture mais tourne lui aussi avec le `CODEX_HOME` dédié, sans `~/.codex/AGENTS.md` ni skills utilisateur ; l'implémentation (`/debat valider`) et le Mode Claudex gardent la config complète.
 Le modèle Codex se règle avec `DANDY_CODEX_MODEL` (défaut `gpt-6-luna`), l'effort avec `DANDY_CODEX_EFFORT` (défaut `low`). En discussion, Codex tourne hors du dossier de projet, comme Claude.
 
 ## Économie de jetons
