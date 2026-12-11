@@ -111,6 +111,12 @@ async function runImplementation(agent, state) {
   }
 }
 
+/** Lance un débat : compté dans gatewayState.debating tant qu'il tourne. */
+function launchDebate(agent, state, work) {
+  gatewayState.debating++
+  launch(agent, state, () => work().finally(() => { gatewayState.debating-- }))
+}
+
 function launch(agent, state, work, restoreTo) {
   state.running = true
   state.stop = false
@@ -351,7 +357,7 @@ function handle(invocation) {
 
   if (command === 'valider') {
     if (!state) return { kind: 'error', text: 'Aucune spécification à valider : lance d’abord /debat <besoin>.' }
-    launch(agent, state, () => runImplementation(agent, state))
+    launchDebate(agent, state, () => runImplementation(agent, state))
     return { kind: 'success', text: 'Spécification validée : Codex implémente, puis Claude relit.' }
   }
   if (command === 'relancer') {
@@ -359,7 +365,7 @@ function handle(invocation) {
     const opening = arg
       ? `L’humain relance le débat avec cette consigne : « ${arg} ». Reprends à partir de là.`
       : 'L’humain relance le débat pour de nouveaux allers-retours : reprends là où vous en étiez.'
-    launch(agent, state, () => runRounds(agent, state, opening))
+    launchDebate(agent, state, () => runRounds(agent, state, opening))
     return { kind: 'success', text: `Débat relancé pour ${MAX_ROUNDS} allers-retours au maximum.` }
   }
 
@@ -369,7 +375,7 @@ function handle(invocation) {
   const architect = current.provider === ARCHITECT.provider ? DEVELOPER : ARCHITECT
   state = { po: { provider: current.provider, model: current.model }, architect, running: false, stop: false }
   states.set(agent.id, state)
-  launch(agent, state, () => runRounds(agent, state, `Voici le besoin exprimé par l’humain : « ${input} ». Ouvre le débat avec ton analyse.`))
+  launchDebate(agent, state, () => runRounds(agent, state, `Voici le besoin exprimé par l’humain : « ${input} ». Ouvre le débat avec ton analyse.`))
   return { kind: 'success', text: `Débat lancé : PO (${leadName(current)}) ↔ architecte (${architect === DEVELOPER ? 'Codex' : 'Claude'}), ${MAX_ROUNDS} allers-retours au maximum.` }
 }
 

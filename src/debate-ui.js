@@ -90,6 +90,7 @@
           return;
         }
         hint.textContent = '';
+        debate.setAttribute('aria-pressed', 'true');
         submit(`/debat ${text}`);
       }, { title: 'Le PO et Claude débattent du texte saisi (3 tours max), puis le PO rédige la spec' });
       const all = button('Tous', (b) => {
@@ -98,6 +99,7 @@
         groupOn = on;
         submit(`/groupe ${on ? 'on' : 'off'}`);
       }, { title: 'Discussion de groupe dans toutes les séances : le lead répond, Claude objecte, le lead conclut par une décision' });
+      debate.className = 'dh-debate';
       all.className = 'dh-all';
       const stop = button('Stop', () => submit('/debat stop'), { title: 'Arrête le débat après l’intervention en cours' });
       stop.className = 'dh-stop';
@@ -206,6 +208,8 @@
       const u = await (await fetch('http://127.0.0.1:18701/usage', { cache: 'no-store' })).json();
       groupOn = u.groupOn === true;
       document.querySelector('.dh-debate-bar .dh-all')?.setAttribute('aria-pressed', String(groupOn));
+      // « Débattre » en couleur tant qu'un débat (ou son implémentation) est en cours.
+      document.querySelector('.dh-debate-bar .dh-debate')?.setAttribute('aria-pressed', String(u.debating === true));
       const part = (name, color, x) => `<b style="color:${color}">${name}</b> ${fmt(x.input + x.output)}`;
       // LLM local : nom de la famille du modèle réellement utilisé (« Qwen », « Gemma »…),
       // ou « Local » tant qu'aucune réponse n'a été comptée.

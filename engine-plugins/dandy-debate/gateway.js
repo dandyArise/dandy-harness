@@ -41,6 +41,8 @@ export const gatewayState = {
   lead: 'LM Studio',
   /** Enchaînement des tâches : arrêt demandé (/debat stop), tâches ouvertes de l'arbre. */
   autoStop: false,
+  /** Débats en cours (/debat, relancer, valider), lu par l'app pour colorer « Débattre ». */
+  debating: 0,
   openTasks: 0,
   /** Interrupteur « Tous » (mode groupe), lu par l'app. */
   groupOn: true,
@@ -711,7 +713,7 @@ export function startGateway(port, logger) {
     req.on('data', (d) => { chunks.push(d) })
     req.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8')
-      if (req.method === 'GET' && req.url.startsWith('/usage')) return sendJson(res, 200, { ...gatewayState.usage, groupOn: gatewayState.groupOn })
+      if (req.method === 'GET' && req.url.startsWith('/usage')) return sendJson(res, 200, { ...gatewayState.usage, groupOn: gatewayState.groupOn, debating: gatewayState.debating > 0 })
       if (req.method === 'GET' && req.url.startsWith('/v1/models')) {
         return sendJson(res, 200, { object: 'list', data: MODELS.map((m) => ({ ...m, object: 'model' })) })
       }
