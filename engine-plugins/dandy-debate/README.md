@@ -7,7 +7,7 @@ Dans l'app, tout se fait sans taper de commande (script `src/debate-ui.js`) :
 
 - **Débattre**, au-dessus du champ de saisie, lance un débat sur le texte saisi.
 - **Tous** (actif par défaut) : le modèle de la séance répond, Codex donne son avis de développeur en deux ou trois phrases, Claude objecte, le modèle de la séance révise, Claude clôt par une décision. Aucun rôle n'est imposé : tu les attribues dans ton message si tu veux. Les réponses restent courtes (quelques phrases). Le dernier agent à parler clôt la discussion ; sous la clôture, des boutons permettent de continuer, ou de faire conclure par Claude ou Codex (prompt de dev ou avis final). En commande : `/groupe continuer`, `/groupe clore claude|codex dev|avis`.
-  Sans modèle local : choisis **Claude Code** ou **Codex** dans le sélecteur de modèle. Ce modèle répond, l'autre agent réagit (accords, objection), puis le premier clôt par une décision. Pour `/debat`, le modèle choisi est le PO ; si c'est Claude, Codex devient l'architecte. Les résumés faits par LM Studio sont alors simplement omis.
+  Sans modèle local : choisis **Claude Code** ou **Codex** dans le sélecteur de modèle. Ce modèle répond, l'autre agent réagit (accords, objection), puis le premier clôt par une décision. Une salutation ou un message trivial n'appelle que le modèle choisi. Pour `/debat`, le modèle choisi est le PO ; si c'est Claude, Codex devient l'architecte. Les résumés faits par LM Studio sont alors simplement omis.
   Sans l'interrupteur, Codex et Claude répondent quand tu t'adresses à tous (« à tous », « @claude », « @codex »).
 - **Stop** arrête un débat en cours.
 - Sous la spec du PO, **Valider la spec** et **Relancer le débat**.
@@ -40,7 +40,7 @@ LM Studio n'a pas de limite, Claude et Codex en ont. La passerelle n'envoie donc
   (lecture du code seulement pendant un débat, `git diff` pendant une revue).
 
 Mesuré : environ 42 500 jetons d'entrée par réponse de Claude avant, environ 1 500 après.
-En mode groupe, Claude puis Codex répondent à une salutation en une phrase chacun. En discussion, chaque agent ne reçoit que le dernier message de l'humain, le dernier message de chacun des autres agents et sa consigne : ni historique, ni résumé. `codex exec` y tourne avec une consigne courte, sans outils ni contexte injecté (skills, MCP/apps, environnement, permissions), et avec un `CODEX_HOME` dédié (`~/.dandy-harness/codex-home`) qui évite `~/.codex/AGENTS.md` ; seul `auth.json` y est recopié, et rapporté si Codex renouvelle le jeton. Mesuré pour une salutation : Codex ≈20K → ≈3,7K jetons d'entrée, Claude ≈1,2K (dont ≈0,9K fixes de `claude -p`).
+En mode groupe, Claude puis Codex répondent à une salutation en une phrase chacun. En discussion, chaque agent ne reçoit que le dernier message de l'humain, le dernier message de chacun des autres agents et sa consigne : ni historique, ni résumé. `codex exec` y tourne avec une consigne courte, sans outils ni contexte injecté (skills, MCP/apps, environnement, permissions), et avec un `CODEX_HOME` dédié (`~/.dandy-harness/codex-home`) qui évite `~/.codex/AGENTS.md` ; seul `auth.json` y est recopié, et rapporté si Codex renouvelle le jeton. Mesuré pour une salutation : Codex ≈20K → ≈2,1K jetons d'entrée, Claude ≈1,2K (dont ≈0,9K fixes de `claude -p`).
 Le compteur « Claude · Codex » à droite des boutons totalise les jetons depuis le lancement.
 
 ## Installation dans le profil `data/profiles/web`

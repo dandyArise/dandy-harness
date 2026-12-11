@@ -238,7 +238,7 @@ const CODEX_CHAT_LEAN = [
   // Contexte injecté
   'skills.include_instructions=false', 'skills.bundled.enabled=false',
   'include_permissions_instructions=false', 'include_environment_context=false',
-  'include_apps_instructions=false', 'include_collaboration_mode_instructions=false',
+  'include_apps_instructions=false', 'include_collaboration_mode_instructions=false', 'agents.enabled=false',
   ...['multi_agent', 'memories', 'apps', 'plugins', 'image_generation', 'goals', 'skill_search', 'browser_use',
     'computer_use', 'tool_suggest', 'remote_plugin', 'in_app_browser', 'sleep_tool', 'code_mode_host', 'hooks']
     .map((f) => `features.${f}=false`),
