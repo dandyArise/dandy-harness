@@ -128,14 +128,46 @@ function chatPrompt(messages, self) {
   last.delete(self)
   // Historique court : les derniers échanges avant ce message, une ligne chacun, sans les
   // consignes du plugin (quelques centaines de jetons au plus).
-  const history = turns.slice(0, Math.max(start, 0)).filter((m) => !own(m)).slice(-HISTORY_TURNS)
+  const history = turns.slice(0, Math.max(start, 0)).filter((m) => !own(m) && m.role !== 'tool').slice(-HISTORY_TURNS)
     .map((m) => `- ${m.role === 'user' ? 'Humain' : 'Agent'} : ${clip(m.text.replace(/\s+/g, ' '), HISTORY_MAX_CHARS)}`)
   const parts = []
   if (history.length) parts.push(`### ÉCHANGES PRÉCÉDENTS (extraits)\n${history.join('\n')}`)
   if (!direct && start < turns.length) parts.push(`### HUMAIN\n${clip(turns[start].text, RECENT_MAX_CHARS)}`)
   for (const [agent, text] of last) parts.push(`### ${agent.toUpperCase()}\n${clip(text, RECENT_MAX_CHARS)}`)
-  parts.push(`### CONSIGNE\n${instruction.text}${budget()}`)
+  parts.push(`### CONSIGNE\n${instruction.text}${budget()}${direct ? toolHint : ''}`)
   return parts.join('\n\n')
+}
+
+// ---- Arbre de tâches (Chronologie) --------------------------------------------------------
+// Claude et Codex passent par des CLI qui n'ont pas les outils du moteur. Pour qu'un travail
+// en plusieurs étapes crée quand même son arbre, la passerelle leur décrit en quelques lignes
+// les deux outils Timeline et convertit leurs lignes « TOOL … » en appels d'outils OpenAI,
+// que le moteur exécute. Les autres outils du moteur ne sont pas exposés (jetons).
+const TIMELINE_TOOLS = ['timeline_tree', 'timeline_tasks']
+let toolHint = ''
+const TOOL_HINT = `
+
+(Outil facultatif) Si la demande est un travail en plusieurs étapes, planifie-le dans la Chronologie : écris, au début de ta réponse, une ligne par appel, puis ta réponse normale.
+TOOL timeline_tree {"action":"start","title":"objectif en 2 à 5 mots","description":"but, 300 caractères max"}
+TOOL timeline_tasks {"tasks":[{"id":"etape-1","title":"…"},{"id":"etape-2","title":"…"}]}
+Pas d'« id » dans timeline_tree : l'app le crée. Pour une question simple, n'écris aucune ligne TOOL.`
+const TOOL_LINE = /^\s*TOOL\s+(timeline_tree|timeline_tasks)\s+(\{.*\})\s*$/gm
+
+/** Sépare les lignes « TOOL » de la réponse : appels d'outils valides, et texte restant. */
+function extractToolCalls(text) {
+  const calls = []
+  const rest = text.replace(TOOL_LINE, (line, name, json) => {
+    try {
+      const args = JSON.parse(json)
+      if (name === 'timeline_tree') {
+        delete args.id
+        if (typeof args.description === 'string' && args.description.length > 320) args.description = `${args.description.slice(0, 319)}…`
+      }
+      calls.push({ id: `call_${randomUUID().slice(0, 8)}`, type: 'function', function: { name, arguments: JSON.stringify(args) } })
+      return ''
+    } catch { return line }
+  })
+  return { calls, rest: rest.replace(/\n{3,}/g, '\n\n').trim() }
 }
 
 /** Prompt selon le type d'intervention : discussion réduite au strict nécessaire. */
@@ -378,7 +410,8 @@ function sendCompletion(res, body, model, result) {
   if (!body.stream) {
     return sendJson(res, 200, {
       id, object: 'chat.completion', created, model,
-      choices: [{ index: 0, message: { role: 'assistant', content: result.text }, finish_reason: 'stop' }], usage,
+      choices: [{ index: 0, message: { role: 'assistant', content: result.text, ...(result.toolCalls?.length ? { tool_calls: result.toolCalls } : {}) },
+        finish_reason: result.toolCalls?.length ? 'tool_calls' : 'stop' }], usage,
     })
   }
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' })
@@ -386,8 +419,9 @@ function sendCompletion(res, body, model, result) {
     id, object: 'chat.completion.chunk', created, model,
     choices: [{ index: 0, delta, finish_reason: finish }], ...extra,
   })}\n\n`)
-  chunk({ role: 'assistant', content: result.text }, null)
-  chunk({}, 'stop', { usage })
+  const calls = result.toolCalls ?? []
+  chunk({ role: 'assistant', content: result.text, ...(calls.length ? { tool_calls: calls.map((c, index) => ({ index, ...c })) } : {}) }, null)
+  chunk({}, calls.length ? 'tool_calls' : 'stop', { usage })
   res.write('data: [DONE]\n\n')
   res.end()
 }
@@ -404,6 +438,16 @@ async function completions(req, res, body) {
     gatewayState.mode = 'chat'
     gatewayState.lead = who === 'codex' ? 'Codex' : 'Claude'
   }
+  // Retour des outils Timeline appelés au tour précédent : la réponse est déjà écrite, on
+  // clôt le tour sans rappeler le CLI (aucun jeton).
+  const tail = body.messages?.at(-1)
+  if (tail?.role === 'tool') {
+    const failed = (body.messages || []).filter((m) => m.role === 'tool').slice(-4)
+      .map((m) => textOf(m.content)).find((t) => /error|invalid/i.test(t))
+    return sendCompletion(res, body, model, { text: failed ? `(Chronologie : ${clip(failed, 200)})` : '', input: 0, output: 0 })
+  }
+  const offered = new Set((body.tools || []).map((t) => t?.function?.name))
+  toolHint = gatewayState.mode === 'chat' && TIMELINE_TOOLS.every((n) => offered.has(n)) ? TOOL_HINT : ''
   let result
   try {
     result = who === 'codex'
@@ -414,6 +458,10 @@ async function completions(req, res, body) {
         : await askCodex(await promptFor(body.messages, apiKey, 'Codex'), NO_PROJECT_MODES.has(gatewayState.mode) ? tmpdir() : cwd))
       : await claudeTurn(body.messages, apiKey, cwd)
     addUsage(who, result)
+    if (toolHint) {
+      const { calls, rest } = extractToolCalls(result.text)
+      if (calls.length) result = { ...result, text: rest, toolCalls: calls }
+    }
   } catch (e) {
     result = { text: `⚠️ ${e.message}`, input: 0, output: 0 }
   }

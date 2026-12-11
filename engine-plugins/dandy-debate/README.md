@@ -131,3 +131,7 @@ un simple « hello » coûtait 12 000 à 15 000 jetons ; sans, environ 2 000. Da
 ```
 
 Pour coder, choisir Mode standard ou Mode Claudex dans le sélecteur de mode.
+
+## Chronologie (arbre de tâches)
+
+`claude -p` et `codex exec` n'ont pas les outils du moteur. Quand Claude ou Codex répond directement à l'humain en discussion, la passerelle leur décrit seulement `timeline_tree` et `timeline_tasks` (≈200 jetons) : pour un travail en plusieurs étapes, ils écrivent des lignes `TOOL …` que la passerelle transforme en appels d'outils, exécutés par le moteur. Le retour de ces outils clôt le tour sans rappeler le CLI.
