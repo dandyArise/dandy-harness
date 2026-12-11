@@ -27,6 +27,7 @@ const KEEP_RECENT = 3 // messages repris tels quels avant la consigne
 const RECENT_MAX_CHARS = 6000
 const HISTORY_TURNS = 6 // discussion : échanges antérieurs repris en extraits
 const HISTORY_MAX_CHARS = 300
+const HUMAN_WHOLE = 2 // derniers messages de l'humain repris en entier dans l'historique
 const CLAUDE_SYSTEM = 'You are Claude, taking part in a conversation with a human and other AI agents. Follow the instruction in the user message. Take on a role only if the human or the instruction gives you one; never ask for a role. Answer in French, directly and concisely. Do not mention the date, time or working directory unless the task needs them.'
 
 /** Contexte partagé avec la commande /debat (même processus). */
@@ -38,6 +39,9 @@ export const gatewayState = {
   codexSandbox: 'read-only',
   /** Agent qui mène la séance (LM Studio, ou Claude / Codex choisis comme modèle). */
   lead: 'LM Studio',
+  /** Enchaînement des tâches : arrêt demandé (/debat stop), tâches ouvertes de l'arbre. */
+  autoStop: false,
+  openTasks: 0,
   /** Interrupteur « Tous » (mode groupe), lu par l'app. */
   groupOn: true,
   usage: {
@@ -92,7 +96,7 @@ function cleanTurns(messages) {
     .filter((m) => m.role !== 'system' && m.role !== 'developer')
     .map((m) => ({ role: m.role, text: textOf(m.content).trim() }))
     // Notes du moteur : heure, changement de modèle (« [model changed: … »).
-    .filter((m) => m.text && !/^(Time sampled while preparing turn|\[model changed:)/.test(m.text))
+    .filter((m) => m.text && !/^(Time sampled while preparing turn|\[model changed:|Current Timeline plan|Task progress checkpoint)/.test(m.text))
 }
 
 /** Suite d'une session Claude reprise : seulement les messages arrivés depuis son dernier tour. */
@@ -128,8 +132,14 @@ function chatPrompt(messages, self) {
   last.delete(self)
   // Historique court : les derniers échanges avant ce message, une ligne chacun, sans les
   // consignes du plugin (quelques centaines de jetons au plus).
-  const history = turns.slice(0, Math.max(start, 0)).filter((m) => !own(m) && m.role !== 'tool').slice(-HISTORY_TURNS)
-    .map((m) => `- ${m.role === 'user' ? 'Humain' : 'Agent'} : ${clip(m.text.replace(/\s+/g, ' '), HISTORY_MAX_CHARS)}`)
+  // Les deux derniers messages de l'humain restent entiers (sa demande, sa spec) ; les
+  // réponses des agents sont réduites à un extrait.
+  const kept = turns.slice(0, Math.max(start, 0)).filter((m) => !own(m) && m.role !== 'tool').slice(-HISTORY_TURNS)
+  let whole = HUMAN_WHOLE
+  for (let i = kept.length - 1; i >= 0; i--) if (kept[i].role === 'user' && whole-- > 0) kept[i].whole = true
+  const history = kept.map((m) => m.whole
+    ? `- Humain : ${clip(m.text, RECENT_MAX_CHARS)}`
+    : `- ${m.role === 'user' ? 'Humain' : 'Agent'} : ${clip(m.text.replace(/\s+/g, ' '), HISTORY_MAX_CHARS)}`)
   const parts = []
   if (history.length) parts.push(`### ÉCHANGES PRÉCÉDENTS (extraits)\n${history.join('\n')}`)
   if (!direct && start < turns.length) parts.push(`### HUMAIN\n${clip(turns[start].text, RECENT_MAX_CHARS)}`)
@@ -150,7 +160,7 @@ const TOOL_HINT = `
 (Outil facultatif) Si la demande est un travail en plusieurs étapes, planifie-le dans la Chronologie : écris, au début de ta réponse, une ligne par appel, puis ta réponse normale.
 TOOL timeline_tree {"action":"start","title":"objectif en 2 à 5 mots","description":"but, 300 caractères max"}
 TOOL timeline_tasks {"tasks":[{"id":"etape-1","title":"…"},{"id":"etape-2","title":"…"}]}
-Pas d'« id » dans timeline_tree : l'app le crée. Pour une question simple, n'écris aucune ligne TOOL.`
+Pas d'« id » dans timeline_tree : l'app le crée. Les tâches seront ensuite réalisées une à une automatiquement : après les lignes TOOL, présente seulement le plan en une ou deux phrases. Pour une question simple, n'écris aucune ligne TOOL.`
 const TOOL_LINE = /^\s*TOOL\s+(timeline_tree|timeline_tasks)\s+(\{.*\})\s*$/gm
 
 /** Sépare les lignes « TOOL » de la réponse : appels d'outils valides, et texte restant. */
@@ -163,7 +173,7 @@ function extractToolCalls(text) {
         delete args.id
         if (typeof args.description === 'string' && args.description.length > 320) args.description = `${args.description.slice(0, 319)}…`
       }
-      calls.push({ id: `call_${randomUUID().slice(0, 8)}`, type: 'function', function: { name, arguments: JSON.stringify(args) } })
+      calls.push(toolCall(PLAN_CALL, name, args))
       return ''
     } catch { return line }
   })
@@ -188,7 +198,7 @@ async function compactPrompt(messages, apiKey) {
   return parts.join('\n\n')
 }
 
-function run(command, args, { input, cwd, timeoutMs, env }) {
+function run(command, args, { input, cwd, timeoutMs, env, signal = gatewayState.signal }) {
   return new Promise((resolve) => {
     // Sous Windows, claude et codex sont des scripts .cmd : passage par le shell, arguments cités.
     const shell = process.platform === 'win32'
@@ -196,11 +206,17 @@ function run(command, args, { input, cwd, timeoutMs, env }) {
     const child = spawn(command, argv, { cwd, shell, windowsHide: true, env: env ?? process.env })
     let out = ''
     let err = ''
-    const timer = setTimeout(() => child.kill(), timeoutMs)
+    // Arrêt (délai, ou bouton Stop de l'app) : sous Windows, tuer tout l'arbre (cmd → node).
+    const kill = () => {
+      if (shell && child.pid) spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true })
+      else child.kill()
+    }
+    const timer = setTimeout(kill, timeoutMs)
+    signal?.addEventListener('abort', kill, { once: true })
     child.stdout.on('data', (d) => { out += d })
     child.stderr.on('data', (d) => { err += d })
     child.on('error', (e) => { err += String(e) })
-    child.on('close', (code) => { clearTimeout(timer); resolve({ code, out, err }) })
+    child.on('close', (code) => { clearTimeout(timer); signal?.removeEventListener('abort', kill); resolve({ code, out, err }) })
     child.stdin.end(input)
   })
 }
@@ -361,6 +377,151 @@ async function askCodex(prompt, cwd) {
   }
 }
 
+// ---- Enchaînement des tâches ------------------------------------------------------------
+// Une fois l'arbre créé (ou sur « Demander la reprise » / « Continuer »), la passerelle fait
+// travailler le modèle de la séance tâche après tâche, dans le même tour du moteur : elle
+// marque la tâche « active », fait réaliser la tâche par Claude ou Codex, la marque « done »
+// (ou « blocked » si l'humain doit répondre), et recommence quand le moteur lui rend le
+// résultat de l'outil. Arrêt : arbre fini, tâche qui attend l'humain, limite atteinte
+// (DANDY_AUTO_MAX_TASKS, DANDY_AUTO_TOKEN_BUDGET), bouton Stop de l'app ou /debat stop.
+const AUTO = process.env.DANDY_AUTO_CONTINUE !== '0'
+const AUTO_MAX_TASKS = Number(process.env.DANDY_AUTO_MAX_TASKS || 8)
+const AUTO_TOKEN_BUDGET = Number(process.env.DANDY_AUTO_TOKEN_BUDGET || 60000)
+const AUTO_WORDS = Number(process.env.DANDY_AUTO_WORDS || 250)
+const PLAN_CALL = 'call_dhp_' // arbre créé par Claude ou Codex
+const WORK_CALL = 'call_dhw_' // étape de l'enchaînement
+const PAUSE_CALL = 'call_dhs_' // suspension demandée depuis la Chronologie
+const PLAN_PREFIX = 'Current Timeline plan (turn-start state, not a new request): '
+const CONTROL = /^(Chronologie|Timeline) · /
+const RESUME_ASK = /Reprenez le travail|Resume the selected|continu|reprends|reprise|enchaîne/i
+const TASKS_ORDER = /^\[Groupe · (Claude|Codex) · tâches\]/
+const autoSpent = new Map() // début du tour -> jetons dépensés par l'enchaînement
+
+const toolCall = (prefix, name, args) =>
+  ({ id: `${prefix}${randomUUID().slice(0, 8)}`, type: 'function', function: { name, arguments: JSON.stringify(args) } })
+
+/** État de l'arbre sélectionné du moteur (début du tour), s'il en a un. */
+function planOf(messages) {
+  for (const m of messages || []) {
+    const text = textOf(m.content)
+    const at = text.indexOf(PLAN_PREFIX)
+    if (at < 0) continue
+    try { return JSON.parse(text.slice(at + PLAN_PREFIX.length).split('\n')[0]) } catch {}
+  }
+  return undefined
+}
+
+const isNote = (text) => /^(Time sampled while preparing turn|\[model changed:|Current Timeline plan|Task progress checkpoint)/.test(text)
+
+/** Arbre courant : état du début du tour, puis appels Timeline émis depuis le début du tour. */
+function workState(messages) {
+  const list = messages || []
+  let start = -1
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].role === 'user' && !isNote(textOf(list[i].content).trim())) { start = i; break }
+  }
+  const plan = planOf(list)
+  const selected = plan?.trees?.find((t) => t.id === plan.selectedTree)
+  const tree = { title: selected?.title ?? '', description: '' }
+  const tasks = new Map((selected?.tasks ?? []).map((t) => [t.id, { ...t }]))
+  for (const g of selected?.groups ?? []) tasks.set(g.id, { ...g, group: true })
+  const steps = [] // appels de l'enchaînement depuis le début du tour
+  const results = [] // réponses rédigées pendant l'enchaînement
+  for (const m of list.slice(start + 1)) {
+    if (m.role !== 'assistant') continue
+    const calls = m.tool_calls || []
+    if (calls.some((c) => c.id?.startsWith(WORK_CALL)) && textOf(m.content).trim()) results.push(textOf(m.content).trim())
+    for (const c of calls) {
+      let args
+      try { args = JSON.parse(c.function?.arguments || '{}') } catch { continue }
+      if (c.function?.name === 'timeline_tree' && args.action === 'start') {
+        tasks.clear()
+        Object.assign(tree, { title: args.title ?? '', description: args.description ?? '' })
+      }
+      if (c.function?.name !== 'timeline_tasks') continue
+      for (const patch of args.tasks || []) {
+        if (!patch?.id) continue
+        tasks.set(patch.id, { status: 'pending', ...tasks.get(patch.id), ...patch })
+        if (c.id?.startsWith(WORK_CALL)) steps.push(patch)
+      }
+    }
+  }
+  const parents = new Set([...tasks.values()].map((t) => t.parent).filter(Boolean))
+  const leaves = [...tasks.values()].filter((t) => !t.group && !parents.has(t.id) && t.status !== 'retired')
+  return { start, tree, leaves, steps, results, human: start >= 0 ? textOf(list[start].content).trim() : '' }
+}
+
+/** Dernière vraie demande de l'humain (hors consignes du plugin et de la Chronologie). */
+function humanRequest(messages) {
+  const turns = cleanTurns(messages)
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const t = turns[i]
+    if (t.role === 'user' && !/^\[(Groupe|Débat)/.test(t.text) && !CONTROL.test(t.text)) return t.text
+  }
+  return ''
+}
+
+function taskPrompt(ws, task, request, self) {
+  const mark = { done: '✓', active: '▶', blocked: '⛔', paused: '⏸', pending: '○' }
+  const parts = []
+  if (request) parts.push(`### DEMANDE DE L'HUMAIN\n${clip(request, RECENT_MAX_CHARS)}`)
+  parts.push(`### ARBRE DE TÂCHES${ws.tree.title ? ` « ${ws.tree.title} »` : ''}\n${ws.tree.description ? `${ws.tree.description}\n` : ''}${
+    ws.leaves.map((t) => `${mark[t.status] ?? '○'} ${t.title}${t.note && t.status === 'done' ? ` — ${clip(t.note, 200)}` : ''}`).join('\n')}`)
+  const previous = ws.results.slice(-2)
+  if (previous.length) parts.push(`### RÉSULTATS DES TÂCHES PRÉCÉDENTES (extraits)\n${previous.map((r) => clip(r, 1500)).join('\n\n')}`)
+  parts.push(`### CONSIGNE\nTu es ${self}. Réalise maintenant la tâche « ${task.title} »${task.description ? ` (${task.description})` : ''}, et seulement celle-là. Donne directement le résultat, concret et vérifiable, en signalant ce qui est incertain. Si tu ne peux pas avancer sans une décision ou une information de l'humain, réponds par une seule ligne : BESOIN HUMAIN : <ta question>.\n(Longueur : ${AUTO_WORDS} mots au plus.)`)
+  return parts.join('\n\n')
+}
+
+const firstSentence = (text) => clip(text.replace(/[#*_>`]/g, '').replace(/\s+/g, ' ').trim().split(/(?<=[.!?])\s/)[0] || 'Fait', 380).replace(/\n\[…tronqué\]$/, '…')
+
+/** Une étape de l'enchaînement : réponse prête pour le moteur (texte + appels d'outils). */
+async function workStep(body, who, { resume = false } = {}) {
+  const ws = workState(body.messages)
+  const self = who === 'codex' ? 'Codex' : 'Claude'
+  const finish = (text) => ({ text, input: 0, output: 0 })
+  const last = ws.steps.at(-1)
+  if (last?.status === 'blocked') return finish(`⏸ En attente de ta réponse : ${last.note}`)
+  if (gatewayState.autoStop) { gatewayState.autoStop = false; return finish('⏹ Enchaînement arrêté à ta demande. « Demander la reprise » pour continuer.') }
+  const eligible = ws.leaves.filter((t) => t.status === 'active' || t.status === 'pending' || (resume && t.status === 'paused'))
+  if (!eligible.length) {
+    const done = ws.leaves.filter((t) => t.status === 'done').length
+    return finish(ws.leaves.length
+      ? `✅ Arbre terminé : ${done}/${ws.leaves.length} tâches faites${ws.leaves.length > done ? ' (les autres sont bloquées ou en pause)' : ''}.`
+      : 'Aucune tâche à enchaîner dans l’arbre sélectionné.')
+  }
+  const key = `${ws.start}|${ws.human.slice(0, 200)}`
+  const spent = autoSpent.get(key) ?? 0
+  const finished = ws.steps.filter((p) => p.status === 'done').length
+  if (finished >= AUTO_MAX_TASKS || spent >= AUTO_TOKEN_BUDGET) {
+    return finish(`⏸ Limite de sécurité atteinte (${finished} tâches, ${Math.round(spent / 1000)}K jetons). « Demander la reprise » pour continuer.`)
+  }
+  // L'arbre suit le travail : la tâche passe « active » avant d'être traitée (sans jeton).
+  const task = eligible.find((t) => t.status === 'active') ?? eligible[0]
+  if (task.status !== 'active') {
+    return { ...finish(`▶ ${task.title}`), toolCalls: [toolCall(WORK_CALL, 'timeline_tasks', { tasks: [{ id: task.id, status: 'active', note: `${self} commence cette tâche.` }] })] }
+  }
+  gatewayState.mode = 'chat'
+  toolHint = ''
+  const prompt = taskPrompt(ws, task, humanRequest(body.messages), self)
+  const result = who === 'codex' ? await askCodex(prompt, tmpdir()) : await askClaude(prompt, undefined)
+  addUsage(who, result)
+  autoSpent.set(key, spent + result.input + result.output)
+  const need = /^\s*\**BESOIN HUMAIN\**\s*:\s*(.+)$/im.exec(result.text)
+  const patch = need
+    ? { id: task.id, status: 'blocked', note: clip(need[1].trim(), 380) }
+    : { id: task.id, status: 'done', note: firstSentence(result.text), details: clip(result.text, 3900) }
+  return { ...result, text: result.text || `✓ ${task.title}`, toolCalls: [toolCall(WORK_CALL, 'timeline_tasks', { tasks: [patch] })] }
+}
+
+/** Suspension demandée depuis la Chronologie : les tâches actives passent en pause. */
+function pauseStep(body) {
+  const active = workState(body.messages).leaves.filter((t) => t.status === 'active')
+  if (!active.length) return { text: 'Rien n’est en cours : aucune tâche à suspendre.', input: 0, output: 0 }
+  return { text: `⏸ ${active.length} tâche(s) suspendue(s).`, input: 0, output: 0,
+    toolCalls: [toolCall(PAUSE_CALL, 'timeline_tasks', { tasks: active.map((t) => ({ id: t.id, status: 'paused', note: 'Suspendue à la demande de l’humain.' })) })] }
+}
+
 function sendJson(res, status, body) {
   res.writeHead(status, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' })
   res.end(JSON.stringify(body))
@@ -438,13 +599,38 @@ async function completions(req, res, body) {
     gatewayState.mode = 'chat'
     gatewayState.lead = who === 'codex' ? 'Codex' : 'Claude'
   }
-  // Retour des outils Timeline appelés au tour précédent : la réponse est déjà écrite, on
-  // clôt le tour sans rappeler le CLI (aucun jeton).
+  // Tâches encore ouvertes dans l'arbre (lu par /groupe continuer).
+  gatewayState.openTasks = workState(body.messages).leaves.filter((t) => ['pending', 'active', 'paused'].includes(t.status)).length
+  const ac = new AbortController()
+  res.on('close', () => { if (!res.writableEnded) ac.abort() })
+  gatewayState.signal = ac.signal
+  const answer = (result) => sendCompletion(res, body, model, result)
+  const guard = async (step) => {
+    try { return answer(await step()) } catch (e) { return answer({ text: `⚠️ ${e.message}`, input: 0, output: 0 }) }
+  }
+  // Retour des outils Timeline : la passerelle enchaîne les tâches (arbre qu'elle vient de
+  // créer, ou étape précédente), sinon clôt le tour par une phrase courte (jamais vide :
+  // le moteur rejette une réponse vide, erreur EMPTY_RESPONSE).
   const tail = body.messages?.at(-1)
   if (tail?.role === 'tool') {
-    const failed = (body.messages || []).filter((m) => m.role === 'tool').slice(-4)
+    const calls = [...(body.messages || [])].reverse().find((m) => m.role === 'assistant')?.tool_calls || []
+    const ids = new Set(calls.map((c) => c.id))
+    const failed = (body.messages || []).filter((m) => m.role === 'tool' && ids.has(m.tool_call_id))
       .map((m) => textOf(m.content)).find((t) => /error|invalid/i.test(t))
-    return sendCompletion(res, body, model, { text: failed ? `(Chronologie : ${clip(failed, 200)})` : '', input: 0, output: 0 })
+    if (failed) return answer({ text: `⚠️ Chronologie : ${clip(failed, 300)}`, input: 0, output: 0 })
+    const ours = calls.some((c) => c.id?.startsWith(WORK_CALL) || c.id?.startsWith(PLAN_CALL))
+    if (AUTO && ours) {
+      const resume = RESUME_ASK.test(workState(body.messages).human)
+      return guard(() => workStep(body, who, { resume }))
+    }
+    return answer({ text: calls.some((c) => c.id?.startsWith(PAUSE_CALL)) ? 'Travail suspendu.' : 'Chronologie mise à jour.', input: 0, output: 0 })
+  }
+  // Commandes de la Chronologie (« Demander la reprise », « Suspendre ») et bouton
+  // « Continuer » quand un arbre attend : traitées sans appel au modèle pour l'aiguillage.
+  if (lastTurn?.role === 'user' && (CONTROL.test(lastTurn.text) || TASKS_ORDER.test(lastTurn.text))) {
+    if (/suspendez|pause the|Suspend/i.test(lastTurn.text)) return answer(pauseStep(body))
+    gatewayState.autoStop = false
+    return guard(() => workStep(body, who, { resume: true }))
   }
   const offered = new Set((body.tools || []).map((t) => t?.function?.name))
   toolHint = gatewayState.mode === 'chat' && TIMELINE_TOOLS.every((n) => offered.has(n)) ? TOOL_HINT : ''
@@ -460,12 +646,13 @@ async function completions(req, res, body) {
     addUsage(who, result)
     if (toolHint) {
       const { calls, rest } = extractToolCalls(result.text)
-      if (calls.length) result = { ...result, text: rest, toolCalls: calls }
+      if (calls.length) result = { ...result, text: rest || 'Plan enregistré dans la Chronologie.', toolCalls: calls }
     }
   } catch (e) {
     result = { text: `⚠️ ${e.message}`, input: 0, output: 0 }
   }
-  return sendCompletion(res, body, model, result)
+  if (!result.text?.trim() && !result.toolCalls?.length) result = { ...result, text: '(réponse vide)' }
+  return answer(result)
 }
 
 /** Démarre la passerelle ; renvoie une fonction d'arrêt. */

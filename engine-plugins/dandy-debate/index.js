@@ -228,6 +228,13 @@ function groupFollowUp(agent, args) {
   const lead = agent.model.current?.()
   if (action === 'continuer') {
     if (!lead) return { kind: 'error', text: 'Choisis d’abord un modèle dans le sélecteur.' }
+    // Un arbre de tâches attend : « Continuer » reprend les tâches, pas la discussion.
+    // Le modèle local n'enchaîne pas via la passerelle : Claude prend alors les tâches.
+    if (gatewayState.openTasks > 0) {
+      const name = leadName(lead) === 'Codex' ? 'Codex' : 'Claude'
+      launch(agent, state, () => speak(agent, name === 'Codex' ? DEVELOPER : ARCHITECT, `[Groupe · ${name} · tâches]\nEnchaîne les tâches ouvertes de l’arbre.`, 'chat'))
+      return { kind: 'success', text: `${name} reprend les tâches de l’arbre.` }
+    }
     launch(agent, state, async () => {
       await speak(agent, lead, `[Groupe · ${leadName(lead)} · suite]\nL’humain veut poursuivre la discussion. Reprends là où elle s’est arrêtée : ce qui reste ouvert, et ta position. ${GROUP_ROLES} ${GROUP_ARGUE}`)
       if (!state.stop) await runGroup(agent, state, { provider: lead.provider, model: lead.model }, 'poursuivre la discussion ci-dessus')
@@ -253,6 +260,10 @@ function maybeGroupReply(agent) {
   const lead = agent.model.current?.()
   if (!lead) return
   // Le lead a répondu, et personne d'autre encore (sinon le groupe a déjà parlé).
+  // Commande de la Chronologie, ou tour qui a planifié / enchaîné des tâches : le travail
+  // est fait, pas de discussion de groupe par-dessus.
+  if (/^(Chronologie|Timeline) · /.test(text)) return
+  if (turn.after.some((m) => m?.role === 'tool' || (m?.content ?? []).some((b) => /tool/i.test(b?.type ?? '')))) return
   const answers = turn.after.filter((m) => m?.role === 'assistant')
   const othersAlready = answers.some((m) => m?.source?.provider && m.source.provider !== lead.provider)
   if (!answers.length && fallback(agent, turn, text, lead)) return
@@ -329,7 +340,9 @@ function handle(invocation) {
   const command = (verb || '').toLowerCase()
 
   if (command === 'stop') {
-    if (!state?.running) return { kind: 'success', text: 'Aucun débat en cours.' }
+    // Arrête aussi l'enchaînement des tâches de la Chronologie après la tâche en cours.
+    if (agent.status === 'running') gatewayState.autoStop = true
+    if (!state?.running) return { kind: 'success', text: gatewayState.autoStop ? 'L’enchaînement des tâches s’arrêtera après la tâche en cours.' : 'Aucun débat en cours.' }
     state.stop = true
     return { kind: 'success', text: 'Le débat s’arrêtera après l’intervention en cours.' }
   }

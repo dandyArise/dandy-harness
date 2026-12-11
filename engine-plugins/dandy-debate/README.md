@@ -134,4 +134,15 @@ Pour coder, choisir Mode standard ou Mode Claudex dans le sélecteur de mode.
 
 ## Chronologie (arbre de tâches)
 
-`claude -p` et `codex exec` n'ont pas les outils du moteur. Quand Claude ou Codex répond directement à l'humain en discussion, la passerelle leur décrit seulement `timeline_tree` et `timeline_tasks` (≈200 jetons) : pour un travail en plusieurs étapes, ils écrivent des lignes `TOOL …` que la passerelle transforme en appels d'outils, exécutés par le moteur. Le retour de ces outils clôt le tour sans rappeler le CLI.
+`claude -p` et `codex exec` n'ont pas les outils du moteur. Quand Claude ou Codex répond directement à l'humain en discussion, la passerelle leur décrit seulement `timeline_tree` et `timeline_tasks` (≈200 jetons) : pour un travail en plusieurs étapes, ils écrivent des lignes `TOOL …` que la passerelle transforme en appels d'outils, exécutés par le moteur.
+
+**Enchaînement automatique.** Une fois l'arbre créé, la passerelle fait réaliser les tâches une par une par le modèle de la séance (Claude ou Codex), dans le même tour : elle passe la tâche en « active » (sans jeton), envoie au CLI la demande de l'humain, l'arbre et les deux derniers résultats, puis passe la tâche en « done » avec une note et le détail. Le panneau Chronologie suit à chaque étape. L'enchaînement s'arrête quand :
+
+- l'arbre est terminé ;
+- une tâche attend l'humain (le modèle répond `BESOIN HUMAIN : …`, la tâche passe en « blocked ») ;
+- une limite est atteinte : `DANDY_AUTO_MAX_TASKS` (8 tâches par tour) ou `DANDY_AUTO_TOKEN_BUDGET` (60 000 jetons) ;
+- l'humain clique sur Stop dans l'app (le CLI en cours est tué) ou tape `/debat stop` (arrêt après la tâche en cours).
+
+« Demander la reprise » dans la Chronologie, ou « Continuer » quand un arbre a des tâches ouvertes, relance l'enchaînement ; « Suspendre » met en pause les tâches actives. `DANDY_AUTO_CONTINUE=0` désactive l'enchaînement ; `DANDY_AUTO_WORDS` règle la longueur de chaque résultat (250 mots). Après un tour qui a planifié ou enchaîné des tâches, la discussion de groupe ne se relance pas.
+
+La passerelle ne renvoie jamais une réponse vide (sinon le moteur échoue avec `EMPTY_RESPONSE`). Dans l'historique des discussions, les deux derniers messages de l'humain restent entiers ; seules les réponses des agents sont réduites à un extrait.
