@@ -144,6 +144,13 @@ function chatPrompt(messages, self) {
     : `- ${m.role === 'user' ? 'Humain' : 'Agent'} : ${clip(m.text.replace(/\s+/g, ' '), HISTORY_MAX_CHARS)}`)
   const parts = []
   if (history.length) parts.push(`### ÉCHANGES PRÉCÉDENTS (extraits)\n${history.join('\n')}`)
+  // Demande qui porte sur le travail de l'arbre (rapport, synthèse, résultats…) : les
+  // résultats des tâches faites sont repris, sinon les agents disent ne pas les avoir.
+  const asked = direct ? instruction.text : turns[start]?.text ?? ''
+  if (ABOUT_RESULTS.test(`${asked}\n${instruction.text}`)) {
+    const done = pastResults(messages).slice(-AUTO_RESULTS)
+    if (done.length) parts.push(`### RÉSULTATS DES TÂCHES DE LA CHRONOLOGIE\n${done.map((r) => `#### ${r.title}\n${clip(r.text, RESULT_MAX_CHARS)}`).join('\n\n')}`)
+  }
   if (!direct && start < turns.length) parts.push(`### HUMAIN\n${clip(turns[start].text, RECENT_MAX_CHARS)}`)
   for (const [agent, text] of last) parts.push(`### ${agent.toUpperCase()}\n${clip(text, RECENT_MAX_CHARS)}`)
   parts.push(`### CONSIGNE\n${instruction.text}${budget()}${direct ? toolHint : ''}`)
@@ -394,6 +401,8 @@ const AUTO_MAX_TASKS = Number(process.env.DANDY_AUTO_MAX_TASKS || 8)
 const AUTO_TOKEN_BUDGET = Number(process.env.DANDY_AUTO_TOKEN_BUDGET || 60000)
 const AUTO_WORDS = Number(process.env.DANDY_AUTO_WORDS || 250)
 const AUTO_RESULTS = 8 // résultats précédents repris dans la consigne d'une tâche
+const RESULT_MAX_CHARS = 2500
+const ABOUT_RESULTS = /rapport|synth[eè]se|r[ée]sultat|livrable|t[aâ]che|arbre|extrait|chronologie|r[ée]sum|compil|markdown|\.md\b|bilan|conclusion/i
 // Tâche qui produit un fichier (rapport .md, export PDF…) : Codex, le développeur, la fait
 // dans le dossier de la séance, avec le droit d'écrire.
 const FILE_TASK = /\.(md|txt|csv|json|pdf|html|docx|xlsx|py|js|ts)\b|fichier|workspace|dossier|export|enregistr|pandoc/i
@@ -496,7 +505,7 @@ function taskPrompt(ws, task, request, self, messages, files) {
   parts.push(`### ARBRE DE TÂCHES${ws.tree.title ? ` « ${ws.tree.title} »` : ''}\n${ws.tree.description ? `${ws.tree.description}\n` : ''}${
     ws.leaves.map((t) => `${mark[t.status] ?? '○'} ${t.title}${t.note && t.status === 'done' ? ` — ${clip(t.note, 200)}` : ''}`).join('\n')}`)
   const previous = pastResults(messages).slice(-AUTO_RESULTS)
-  if (previous.length) parts.push(`### RÉSULTATS DES TÂCHES DÉJÀ FAITES (extraits)\n${previous.map((r) => `#### ${r.title}\n${clip(r.text, 1200)}`).join('\n\n')}`)
+  if (previous.length) parts.push(`### RÉSULTATS DES TÂCHES DÉJÀ FAITES (extraits)\n${previous.map((r) => `#### ${r.title}\n${clip(r.text, RESULT_MAX_CHARS)}`).join('\n\n')}`)
   parts.push(`### CONSIGNE\nTu es ${self}. Réalise maintenant la tâche « ${task.title} »${task.description ? ` (${task.description})` : ''}, et seulement celle-là.${files ? ' Crée ou modifie les fichiers demandés dans le dossier courant, puis indique leurs chemins.' : ''} Donne directement le résultat, concret et vérifiable, en signalant ce qui est incertain. Si tu ne peux pas avancer sans une décision ou une information de l'humain, réponds par une seule ligne : BESOIN HUMAIN : <ta question>.\n(Longueur : ${AUTO_WORDS} mots au plus.)`)
   return parts.join('\n\n')
 }
@@ -684,7 +693,7 @@ async function completions(req, res, body) {
   const current = toolHint ? planOf(body.messages)?.trees?.find((t) => t.id === planOf(body.messages).selectedTree) : undefined
   if (current) toolHint += `\nArbre existant : « ${current.title} »${current.unfinished ? ` (${current.unfinished} tâches ouvertes)` : ' (terminé)'}.`
   // Diagnostic léger (aucun contenu) : outils proposés par le moteur et mode retenu.
-  try { writeFileSync(join(tmpdir(), 'dandy-gateway-tools.txt'), `${new Date().toISOString()} who=${who} mode=${gatewayState.mode} hint=${Boolean(toolHint)} last=${lastTurn?.role}:${JSON.stringify((lastTurn?.text ?? '').slice(0, 60))}\ntools=${[...offered].join(',')}\n`) } catch {}
+  try { writeFileSync(join(tmpdir(), 'dandy-gateway-tools.txt'), `${new Date().toISOString()} who=${who} mode=${gatewayState.mode} hint=${Boolean(toolHint)} results=${pastResults(body.messages).length} last=${lastTurn?.role}:${JSON.stringify((lastTurn?.text ?? '').slice(0, 60))}\ntools=${[...offered].join(',')}\n`) } catch {}
   let result
   try {
     result = who === 'codex'
