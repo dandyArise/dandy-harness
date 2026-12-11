@@ -25,6 +25,8 @@ const LMSTUDIO = (process.env.DANDY_LMSTUDIO_URL || 'http://127.0.0.1:1234').rep
 const SUMMARY_MODEL = process.env.DANDY_SUMMARY_MODEL || 'qwen/qwen4-35b-a3b'
 const KEEP_RECENT = 3 // messages repris tels quels avant la consigne
 const RECENT_MAX_CHARS = 6000
+const HISTORY_TURNS = 6 // discussion : échanges antérieurs repris en extraits
+const HISTORY_MAX_CHARS = 300
 const CLAUDE_SYSTEM = 'You are Claude, taking part in a conversation with a human and other AI agents. Follow the instruction in the user message. Take on a role only if the human or the instruction gives you one; never ask for a role. Answer in French, directly and concisely. Do not mention the date, time or working directory unless the task needs them.'
 
 /** Contexte partagé avec la commande /debat (même processus). */
@@ -89,7 +91,8 @@ function cleanTurns(messages) {
   return (messages || [])
     .filter((m) => m.role !== 'system' && m.role !== 'developer')
     .map((m) => ({ role: m.role, text: textOf(m.content).trim() }))
-    .filter((m) => m.text && !/^Time sampled while preparing turn/.test(m.text))
+    // Notes du moteur : heure, changement de modèle (« [model changed: … »).
+    .filter((m) => m.text && !/^(Time sampled while preparing turn|\[model changed:)/.test(m.text))
 }
 
 /** Suite d'une session Claude reprise : seulement les messages arrivés depuis son dernier tour. */
@@ -112,8 +115,10 @@ function chatPrompt(messages, self) {
   const instruction = turns.pop()
   if (!instruction) return ''
   const own = (m) => m.role === 'user' && /^\[(Groupe|Débat)/.test(m.text)
-  let start = -1
-  for (let i = turns.length - 1; i >= 0; i--) if (turns[i].role === 'user' && !own(turns[i])) { start = i; break }
+  // Réponse directe à l'humain (Claude ou Codex choisi comme modèle) : la consigne est son message.
+  const direct = instruction.role === 'user' && !own(instruction)
+  let start = turns.length
+  if (!direct) for (let i = turns.length - 1; i >= 0; i--) if (turns[i].role === 'user' && !own(turns[i])) { start = i; break }
   const last = new Map() // agent -> dernier texte
   let speaker = gatewayState.lead || 'LM Studio' // le modèle de la séance répond le premier à l'humain
   for (const m of turns.slice(start + 1)) {
@@ -121,8 +126,13 @@ function chatPrompt(messages, self) {
     else if (m.role === 'assistant') last.set(speaker, m.text)
   }
   last.delete(self)
+  // Historique court : les derniers échanges avant ce message, une ligne chacun, sans les
+  // consignes du plugin (quelques centaines de jetons au plus).
+  const history = turns.slice(0, Math.max(start, 0)).filter((m) => !own(m)).slice(-HISTORY_TURNS)
+    .map((m) => `- ${m.role === 'user' ? 'Humain' : 'Agent'} : ${clip(m.text.replace(/\s+/g, ' '), HISTORY_MAX_CHARS)}`)
   const parts = []
-  if (start >= 0) parts.push(`### HUMAIN\n${clip(turns[start].text, RECENT_MAX_CHARS)}`)
+  if (history.length) parts.push(`### ÉCHANGES PRÉCÉDENTS (extraits)\n${history.join('\n')}`)
+  if (!direct && start < turns.length) parts.push(`### HUMAIN\n${clip(turns[start].text, RECENT_MAX_CHARS)}`)
   for (const [agent, text] of last) parts.push(`### ${agent.toUpperCase()}\n${clip(text, RECENT_MAX_CHARS)}`)
   parts.push(`### CONSIGNE\n${instruction.text}${budget()}`)
   return parts.join('\n\n')
