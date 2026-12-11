@@ -111,10 +111,10 @@ async function runImplementation(agent, state) {
   }
 }
 
-function launch(agent, state, work) {
+function launch(agent, state, work, restoreTo) {
   state.running = true
   state.stop = false
-  const restore = agent.model.current?.()
+  const restore = restoreTo ?? agent.model.current?.()
   work()
     .catch((e) => agent.ctx?.logger?.('dandy-debate')?.warn?.(e))
     .finally(() => {
@@ -255,6 +255,7 @@ function maybeGroupReply(agent) {
   // Le lead a répondu, et personne d'autre encore (sinon le groupe a déjà parlé).
   const answers = turn.after.filter((m) => m?.role === 'assistant')
   const othersAlready = answers.some((m) => m?.source?.provider && m.source.provider !== lead.provider)
+  if (!answers.length && fallback(agent, turn, text, lead)) return
   if (!answers.length || othersAlready) return
   if (!gatewayState.groupOn && !TO_ALL.test(text)) return
   handled.set(agent.id, turn.message.id)
@@ -281,6 +282,31 @@ Tu es Codex. L’humain a écrit : « ${text} ». ${name === 'LM Studio' ? 'LM S
     return
   }
   launch(agent, state, () => runGroup(agent, state, { provider: lead.provider, model: lead.model }, text))
+}
+
+// Modèle local en échec (déchargé dans LM Studio, fenêtre de contexte trop petite…) : Claude
+// prend le relais pour ce message et la séance reste sur Claude, sans nouvel essai en local.
+const failedTurns = new Map() // session.id -> message d'erreur du dernier tour
+function fallback(agent, turn, text, lead) {
+  const error = failedTurns.get(agent.session?.id)
+  if (error === undefined || leadName(lead) !== 'LM Studio') return false
+  failedTurns.delete(agent.session?.id)
+  handled.set(agent.id, turn.message.id)
+  const state = states.get(agent.id) ?? { running: false, stop: false }
+  states.set(agent.id, state)
+  gatewayState.lead = 'Claude'
+  launch(agent, state, async () => {
+    await speak(agent, ARCHITECT,
+      `[Groupe · Claude · relais]\nLe modèle local n’a pas pu répondre (${error.slice(0, 160)}). Tu prends le relais : réponds directement à la question de l’humain : « ${text} ». Ne parle pas de l’incident. ${GROUP_ARGUE}`, 'chat')
+    if (state.stop || !gatewayState.groupOn) return
+    if (isSmallTalk(text)) {
+      await speak(agent, DEVELOPER,
+        `[Groupe · Codex]\nTu es Codex. L’humain a écrit : « ${text} ». Claude a déjà répondu. Réponds à ton tour en une seule phrase courte, sans répéter sa réponse.`, 'greet')
+      return
+    }
+    await runDuo(agent, state, ARCHITECT, text)
+  }, ARCHITECT)
+  return true
 }
 
 function toggleGroup(agent, arg) {
@@ -360,7 +386,12 @@ export function apply(ctx) {
   }, { global: true })
   // Jetons du LLM local : chaque réponse écrite dans une séance porte son usage. On ne
   // compte que les ajouts en direct (depuis le lancement), pas l'historique rejoué.
-  ctx.on('session/event', (_session, event) => {
+  ctx.on('session/event', (session, event) => {
+    if (event?.type === 'turn/end') {
+      if (event.data?.reason?.kind === 'error') failedTurns.set(session?.id, String(event.data.reason.error?.message ?? 'erreur'))
+      else failedTurns.delete(session?.id)
+      return
+    }
     if (event?.type !== 'assistant/message') return
     const source = event.data?.message?.source
     if (!source || !LOCAL_PROVIDER.test(source.provider ?? '')) return
