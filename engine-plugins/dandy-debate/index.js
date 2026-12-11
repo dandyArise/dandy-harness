@@ -84,7 +84,7 @@ async function runRounds(agent, state, opening) {
     poAgreed = agreed(poText)
     if (state.stop) break
     if (round > 1 && poAgreed && archAgreed) break
-    const archText = await speak(agent, ARCHITECT,
+    const archText = await speak(agent, state.architect ?? ARCHITECT,
       `[Débat · tour ${round}/${MAX_ROUNDS} · Architecte]\n${ARCH_RULES}\nRéponds à la dernière intervention du PO.\n${AGREE}`)
     archAgreed = agreed(archText)
     if (poAgreed && archAgreed) break
@@ -326,10 +326,12 @@ function handle(invocation) {
 
   const current = agent.model.current?.()
   if (!current) return { kind: 'error', text: 'Choisis d’abord le modèle du PO dans le sélecteur de modèle.' }
-  state = { po: { provider: current.provider, model: current.model }, running: false, stop: false }
+  // Sans modèle local : si Claude est choisi comme PO, Codex tient le rôle d'architecte.
+  const architect = current.provider === ARCHITECT.provider ? DEVELOPER : ARCHITECT
+  state = { po: { provider: current.provider, model: current.model }, architect, running: false, stop: false }
   states.set(agent.id, state)
   launch(agent, state, () => runRounds(agent, state, `Voici le besoin exprimé par l’humain : « ${input} ». Ouvre le débat avec ton analyse.`))
-  return { kind: 'success', text: `Débat lancé : PO (${current.model}) ↔ architecte (Claude), ${MAX_ROUNDS} allers-retours au maximum.` }
+  return { kind: 'success', text: `Débat lancé : PO (${leadName(current)}) ↔ architecte (${architect === DEVELOPER ? 'Codex' : 'Claude'}), ${MAX_ROUNDS} allers-retours au maximum.` }
 }
 
 export function apply(ctx) {
