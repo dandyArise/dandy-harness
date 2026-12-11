@@ -136,7 +136,7 @@ Pour coder, choisir Mode standard ou Mode Claudex dans le sélecteur de mode.
 
 `claude -p` et `codex exec` n'ont pas les outils du moteur. Quand Claude ou Codex répond directement à l'humain en discussion, la passerelle leur décrit seulement `timeline_tree` et `timeline_tasks` (≈200 jetons) : pour un travail en plusieurs étapes, ils écrivent des lignes `TOOL …` que la passerelle transforme en appels d'outils, exécutés par le moteur.
 
-**Enchaînement automatique.** Une fois l'arbre créé, la passerelle fait réaliser les tâches une par une par le modèle de la séance (Claude ou Codex), dans le même tour : elle passe la tâche en « active » (sans jeton), envoie au CLI la demande de l'humain, l'arbre et les deux derniers résultats, puis passe la tâche en « done » avec une note et le détail. Le panneau Chronologie suit à chaque étape. L'enchaînement s'arrête quand :
+**Enchaînement automatique.** Une fois l'arbre créé, la passerelle fait réaliser les tâches une par une, dans le même tour. En mode « Tous », Claude et Codex se partagent l'arbre, une tâche sur deux (le modèle de la séance prend la première) ; sinon le modèle de la séance fait tout : elle passe la tâche en « active » (sans jeton), envoie au CLI la demande de l'humain, l'arbre et les deux derniers résultats, puis passe la tâche en « done » avec une note et le détail. Le panneau Chronologie suit à chaque étape. L'enchaînement s'arrête quand :
 
 - l'arbre est terminé ;
 - une tâche attend l'humain (le modèle répond `BESOIN HUMAIN : …`, la tâche passe en « blocked ») ;

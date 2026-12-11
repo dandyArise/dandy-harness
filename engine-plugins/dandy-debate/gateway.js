@@ -478,7 +478,6 @@ const firstSentence = (text) => clip(text.replace(/[#*_>`]/g, '').replace(/\s+/g
 /** Une étape de l'enchaînement : réponse prête pour le moteur (texte + appels d'outils). */
 async function workStep(body, who, { resume = false } = {}) {
   const ws = workState(body.messages)
-  const self = who === 'codex' ? 'Codex' : 'Claude'
   const finish = (text) => ({ text, input: 0, output: 0 })
   const last = ws.steps.at(-1)
   if (last?.status === 'blocked') return finish(`⏸ En attente de ta réponse : ${last.note}`)
@@ -498,20 +497,27 @@ async function workStep(body, who, { resume = false } = {}) {
   }
   // L'arbre suit le travail : la tâche passe « active » avant d'être traitée (sans jeton).
   const task = eligible.find((t) => t.status === 'active') ?? eligible[0]
+  // Mode « Tous » : Claude et Codex se partagent l'arbre, une tâche sur deux (le modèle de
+  // la séance prend la première). Sinon, le modèle de la séance fait tout.
+  const other = who === 'codex' ? 'claude' : 'codex'
+  const worker = gatewayState.groupOn && ws.leaves.indexOf(task) % 2 === 1 ? other : who
+  const self = worker === 'codex' ? 'Codex' : 'Claude'
   if (task.status !== 'active') {
-    return { ...finish(`▶ ${task.title}`), toolCalls: [toolCall(WORK_CALL, 'timeline_tasks', { tasks: [{ id: task.id, status: 'active', note: `${self} commence cette tâche.` }] })] }
+    return { ...finish(`▶ ${self} · ${task.title}`), toolCalls: [toolCall(WORK_CALL, 'timeline_tasks', { tasks: [{ id: task.id, status: 'active', note: `${self} commence cette tâche.` }] })] }
   }
   gatewayState.mode = 'chat'
   toolHint = ''
   const prompt = taskPrompt(ws, task, humanRequest(body.messages), self)
-  const result = who === 'codex' ? await askCodex(prompt, tmpdir()) : await askClaude(prompt, undefined)
-  addUsage(who, result)
+  const result = worker === 'codex' ? await askCodex(prompt, tmpdir()) : await askClaude(prompt, undefined)
+  addUsage(worker, result)
+  // Le badge du message est celui du modèle de la séance : le texte nomme l'agent qui a travaillé.
   autoSpent.set(key, spent + result.input + result.output)
   const need = /^\s*\**BESOIN HUMAIN\**\s*:\s*(.+)$/im.exec(result.text)
   const patch = need
     ? { id: task.id, status: 'blocked', note: clip(need[1].trim(), 380) }
     : { id: task.id, status: 'done', note: firstSentence(result.text), details: clip(result.text, 3900) }
-  return { ...result, text: result.text || `✓ ${task.title}`, toolCalls: [toolCall(WORK_CALL, 'timeline_tasks', { tasks: [patch] })] }
+  const text = result.text || `✓ ${task.title}`
+  return { ...result, text: worker === who ? text : `**${self}** · ${text}`, toolCalls: [toolCall(WORK_CALL, 'timeline_tasks', { tasks: [patch] })] }
 }
 
 /** Suspension demandée depuis la Chronologie : les tâches actives passent en pause. */
