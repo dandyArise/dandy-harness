@@ -20,11 +20,11 @@ $downloadBase = "https://nodejs.org/dist/v$NodeVersion"
 $stagePath = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $stagePath | Out-Null
 $archivePath = Join-Path $stagePath $archiveName
-$checksums = (Invoke-WebRequest "$downloadBase/SHASUMS256.txt").Content
+$checksums = (Invoke-WebRequest -UseBasicParsing "$downloadBase/SHASUMS256.txt").Content
 $checksumLine = $checksums -split "`n" | Where-Object { $_.TrimEnd().EndsWith("  $archiveName") }
 if (@($checksumLine).Count -ne 1) { throw 'Node archive checksum is unavailable or ambiguous.' }
 $expected = ($checksumLine -split '\s+')[0]
-Invoke-WebRequest "$downloadBase/$archiveName" -OutFile $archivePath
+Invoke-WebRequest -UseBasicParsing "$downloadBase/$archiveName" -OutFile $archivePath
 if ((Get-FileHash $archivePath -Algorithm SHA256).Hash -ne $expected) { throw 'Node archive checksum mismatch.' }
 Expand-Archive -LiteralPath $archivePath -DestinationPath $stagePath
 New-Item -ItemType Directory -Path $runtimePath -Force | Out-Null
