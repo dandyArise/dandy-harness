@@ -10,6 +10,8 @@ Dans l'app, tout se fait sans taper de commande (script `src/debate-ui.js`) :
   Sans modèle local : choisis **Claude Code** ou **Codex** dans le sélecteur de modèle. Ce modèle répond, l'autre agent réagit (accords, objection), puis le premier clôt par une décision. Pour une salutation, l'autre agent répond en une phrase. Pour `/debat`, le modèle choisi est le PO ; si c'est Claude, Codex devient l'architecte. Les résumés faits par LM Studio sont alors simplement omis.
   Si le modèle local échoue (déchargé dans LM Studio, fenêtre de contexte trop petite…), Claude prend le relais pour ce message, la discussion continue avec Codex, et la séance reste sur Claude.
   Sans l'interrupteur, Codex et Claude répondent quand tu t'adresses à tous (« à tous », « @claude », « @codex »).
+
+Quand une stratégie autre que **Solo** est choisie, elle remplace le mode **Tous** pour le tour : les agents ne publient pas de réponses de groupe séparées. La barre grise alors **Tous** et l’indique dans son infobulle. Les tours de débat et de Chronologie restent prioritaires.
 - **Stop** arrête un débat en cours.
 - Sous la spec du PO, **Valider la spec** et **Relancer le débat**.
 - Les consignes internes du débat sont repliées en une ligne (« Débat · tour 1/3 · PO »).
@@ -32,16 +34,29 @@ Le modèle Codex se règle avec `DANDY_CODEX_MODEL` (défaut `gpt-6-luna`), l'ef
 
 ## Économie de jetons
 
-LM Studio n'a pas de limite, Claude et Codex en ont. La passerelle n'envoie donc à Claude et
-à Codex que le strict minimum :
+LM Studio n'a pas de limite, Claude et Codex en ont. La passerelle construit un prompt différent
+selon le mode :
 
-- aucune consigne système du moteur (date, dossier, liste d'outils…) ;
-- la consigne, les 3 derniers messages, et un résumé du reste du fil rédigé par Qwen ;
+- aucune consigne système ou développeur du moteur (date, dossier, liste d'outils…) ;
+- en débat ou revue, les trois derniers messages (jusqu'à 6 000 caractères chacun) et un résumé
+  des messages plus anciens, produit par le modèle local configuré dans LM Studio (Qwen par défaut) ;
+- en discussion, la demande actuelle, la dernière réponse de chaque autre agent du tour et un
+  historique borné ; aucun résumé local n'est utilisé dans ce mode ;
 - `claude -p` avec un prompt système court, sans MCP, sans skills et sans outils
   (lecture du code seulement pendant un débat, `git diff` pendant une revue).
 
 Mesuré : environ 42 500 jetons d'entrée par réponse de Claude avant, environ 1 500 après.
-En mode groupe, Claude puis Codex répondent à une salutation en une phrase chacun. En discussion, chaque agent ne reçoit que le dernier message de l'humain, le dernier message de chacun des autres agents et sa consigne : ni historique, ni résumé. `codex exec` y tourne avec une consigne courte, sans outils ni contexte injecté (skills, MCP/apps, environnement, permissions), et avec un `CODEX_HOME` dédié (`~/.dandy-harness/codex-home`) qui évite `~/.codex/AGENTS.md` ; seul `auth.json` y est recopié, et rapporté si Codex renouvelle le jeton. Mesuré pour une salutation : Codex ≈20K → ≈2,1K jetons d'entrée, Claude ≈1,2K (dont ≈0,9K fixes de `claude -p`).
+En discussion de groupe, les réponses arrivent l'une après l'autre dans le même fil. Chaque agent appelé reçoit la demande humaine actuelle et la dernière réponse de chaque autre agent ayant déjà parlé pendant ce tour, limitées chacune à 6 000 caractères.
+
+Ces plafonds s'appliquent aux blocs de contexte, pas à la taille totale du prompt. Les consignes internes du groupe répètent aussi la question humaine sans appliquer ce plafond à cette copie.
+
+Le prompt reprend aussi jusqu'à **six messages antérieurs individuels**, avant la demande humaine actuelle. Les deux demandes humaines précédentes les plus récentes peuvent atteindre 6 000 caractères chacune. Les autres messages antérieurs sont ramenés à un extrait de 300 caractères. Ce plafond compte des messages, pas des paires question-réponse. Les consignes internes du plugin et les messages d'outils ne font pas partie de ces extraits.
+
+Quand Claude ou Codex répond directement à l'humain, le prompt contient sa demande actuelle et les mêmes extraits bornés du fil. Les anciens messages d'assistant sont alors présentés comme des messages d'agent, sans attribution précise.
+
+En débat ou revue, le modèle local résume jusqu'à 60 000 caractères de messages anciens en 120 mots au plus. Si ce résumé échoue, les messages anciens ne sont pas transmis. Les trois derniers messages restent ajoutés au prompt, jusqu'à 6 000 caractères chacun.
+
+`codex exec` en discussion tourne avec une consigne courte, sans outils ni contexte injecté (skills, MCP/apps, environnement, permissions), et avec un `CODEX_HOME` dédié (`~/.dandy-harness/codex-home`) qui évite `~/.codex/AGENTS.md` ; seul `auth.json` y est recopié, et rapporté si Codex renouvelle le jeton. Mesuré pour une salutation : Codex ≈20K → ≈2,1K jetons d'entrée, Claude ≈1,2K (dont ≈0,9K fixes de `claude -p`).
 Le compteur « Claude · Codex » à droite des boutons totalise les jetons depuis le lancement.
 
 ## Installation dans le profil `data/profiles/web`

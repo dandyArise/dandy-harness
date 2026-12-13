@@ -12,7 +12,7 @@ import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { gatewayState, generateStrategy, startGateway } from './gateway.js'
-import { orchestrate, strategyNames } from './strategies.js'
+import { decideTurnPriority, orchestrate, strategyNames } from './strategies.js'
 import { isSmallTalk } from './smalltalk.js'
 
 export const name = 'dandy-debate'
@@ -130,6 +130,14 @@ function launch(agent, state, work, restoreTo) {
     })
 }
 
+function launchGroup(agent, state, work, restoreTo) {
+  gatewayState.groupRunning = true
+  launch(agent, state, async () => {
+    try { await work() }
+    finally { gatewayState.groupRunning = false }
+  }, restoreTo)
+}
+
 
 // ---- Mode groupe -------------------------------------------------------------------------
 // Hors débat, un message adressé à tout le monde (« à tous », « @claude »…) ou envoyé
@@ -138,6 +146,14 @@ function launch(agent, state, work, restoreTo) {
 const GROUP_FILE = join(homedir(), '.dandy-harness', 'group-mode.json')
 const STRATEGY_FILE = join(homedir(), '.dandy-harness', 'strategy.json')
 const STRATEGIES = new Set(Object.keys(strategyNames))
+const strategyStepNames = Object.freeze({
+  'relecture-correction': 'relecture et correction',
+  'participant-2': 'deuxième avis',
+  'participant-3': 'troisième avis',
+  synthese: 'synthèse',
+  verification: 'vérification',
+  correction: 'correction',
+})
 let preferredStrategy = 'solo'
 try {
   const saved = JSON.parse(readFileSync(STRATEGY_FILE, 'utf8')).strategy
@@ -253,10 +269,10 @@ function groupFollowUp(agent, args) {
     // Le modèle local n'enchaîne pas via la passerelle : Claude prend alors les tâches.
     if (gatewayState.openTasks > 0) {
       const name = leadName(lead) === 'Codex' ? 'Codex' : 'Claude'
-      launch(agent, state, () => speak(agent, name === 'Codex' ? DEVELOPER : ARCHITECT, `[Groupe · ${name} · tâches]\nEnchaîne les tâches ouvertes de l’arbre.`, 'chat'))
+      launchGroup(agent, state, () => speak(agent, name === 'Codex' ? DEVELOPER : ARCHITECT, `[Groupe · ${name} · tâches]\nEnchaîne les tâches ouvertes de l’arbre.`, 'chat'))
       return { kind: 'success', text: `${name} reprend les tâches de l’arbre.` }
     }
-    launch(agent, state, async () => {
+    launchGroup(agent, state, async () => {
       await speak(agent, lead, `[Groupe · ${leadName(lead)} · suite]\nL’humain veut poursuivre la discussion. Reprends là où elle s’est arrêtée : ce qui reste ouvert, et ta position. ${GROUP_ROLES} ${GROUP_ARGUE}`)
       if (!state.stop) await runGroup(agent, state, { provider: lead.provider, model: lead.model }, 'poursuivre la discussion ci-dessus')
     })
@@ -266,7 +282,7 @@ function groupFollowUp(agent, args) {
     const target = who === 'codex' ? DEVELOPER : ARCHITECT
     const name = who === 'codex' ? 'Codex' : 'Claude'
     const task = FINISH[kind] ?? FINISH.avis
-    launch(agent, state, () => speak(agent, target, `[Groupe · ${name} · ${kind === 'dev' ? 'prompt de dev' : 'avis final'}]\n${task}`, 'chat'))
+    launchGroup(agent, state, () => speak(agent, target, `[Groupe · ${name} · ${kind === 'dev' ? 'prompt de dev' : 'avis final'}]\n${task}`, 'chat'))
     return { kind: 'success', text: `${name} clôt la discussion (${kind === 'dev' ? 'prompt de dev' : 'avis final'}).` }
   }
   return undefined
@@ -275,6 +291,8 @@ function groupFollowUp(agent, args) {
 function publishStrategy(agent, state, strategy, userRequest, draft, lead) {
   const controller = new AbortController()
   state.strategyController = controller
+  gatewayState.strategyRunning = true
+  gatewayState.strategyStep = `${strategyNames[strategy]} · préparation`
   const leadModel = { provider: lead.provider, model: lead.model }
   const isLocal = ![ARCHITECT.provider, DEVELOPER.provider].includes(lead.provider)
   const participants = [leadModel]
@@ -290,7 +308,10 @@ function publishStrategy(agent, state, strategy, userRequest, draft, lead) {
     try {
       const result = await orchestrate({
         strategy, userRequest, draft, participants, signal: controller.signal,
-        generate: async ({ model, prompt, signal }) => generateStrategy(model, prompt, signal),
+        generate: async ({ model, prompt, signal, role }) => {
+          gatewayState.strategyStep = `${strategyNames[strategy]} · ${strategyStepNames[role] ?? role}`
+          return generateStrategy(model, prompt, signal)
+        },
       })
       if (controller.signal.aborted || result.status === 'cancelled' || !result.finalText) return
       result.warnings.unshift(...warnings)
@@ -306,13 +327,17 @@ function publishStrategy(agent, state, strategy, userRequest, draft, lead) {
       await speak(agent, { provider: 'dandy-strategy', model: 'strategie' }, `[Stratégie - ${strategyNames[strategy]}]`, 'chat')
     } finally {
       gatewayState.strategyText = undefined
-      if (state.strategyController === controller) state.strategyController = undefined
+      if (state.strategyController === controller) {
+        state.strategyController = undefined
+        gatewayState.strategyRunning = false
+        gatewayState.strategyStep = ''
+      }
     }
   })
 }
 
 function maybeGroupReply(agent) {
-  if (!agent?.id || agent.status !== 'idle' || states.get(agent.id)?.running) return
+  if (!agent?.id || agent.status !== 'idle' || states.get(agent.id)?.running || gatewayState.debating > 0) return
   const turn = lastHumanTurn(agent)
   if (!turn || handled.get(agent.id) === turn.message.id) return
   const text = textOf(turn.message).trim()
@@ -328,7 +353,16 @@ function maybeGroupReply(agent) {
   const othersAlready = answers.some((m) => m?.source?.provider && m.source.provider !== lead.provider)
   if (!answers.length && fallback(agent, turn, text, lead)) return
   if (!answers.length || othersAlready) return
-  if (preferredStrategy !== 'solo') {
+  const groupRequested = gatewayState.groupOn || TO_ALL.test(text)
+  const priority = decideTurnPriority({
+    debating: gatewayState.debating > 0,
+    orchestrationRunning: gatewayState.strategyRunning || gatewayState.groupRunning || gatewayState.taskRunning,
+    strategy: preferredStrategy,
+    groupOn: gatewayState.groupOn,
+    explicitToAll: TO_ALL.test(text),
+    timeline: /^(Chronologie|Timeline) · /.test(text) || turn.after.some((m) => m?.role === 'tool' || (m?.content ?? []).some((b) => /tool/i.test(b?.type ?? ''))),
+  })
+  if (priority === 'strategy') {
     handled.set(agent.id, turn.message.id)
     const state = states.get(agent.id) ?? { running: false, stop: false }
     states.set(agent.id, state)
@@ -337,7 +371,7 @@ function maybeGroupReply(agent) {
     publishStrategy(agent, state, preferredStrategy, text, draft, lead)
     return
   }
-  if (!gatewayState.groupOn && !TO_ALL.test(text)) return
+  if (priority !== 'group') return
   handled.set(agent.id, turn.message.id)
   const state = states.get(agent.id) ?? { running: false, stop: false }
   states.set(agent.id, state)
@@ -346,7 +380,7 @@ function maybeGroupReply(agent) {
   // Salutation, remerciement… : Claude répond aussi, mais en une phrase (≈1,5K jetons),
   // sans lancer d'échange argumenté.
   if (isSmallTalk(text)) {
-    launch(agent, state, async () => {
+    launchGroup(agent, state, async () => {
       if (name !== 'Claude') {
         await speak(agent, ARCHITECT,
           `[Groupe · Claude]
@@ -361,7 +395,7 @@ Tu es Codex. L’humain a écrit : « ${text} ». ${name === 'LM Studio' ? 'LM S
     })
     return
   }
-  launch(agent, state, () => runGroup(agent, state, { provider: lead.provider, model: lead.model }, text))
+  launchGroup(agent, state, () => runGroup(agent, state, { provider: lead.provider, model: lead.model }, text))
 }
 
 // Modèle local en échec (déchargé dans LM Studio, fenêtre de contexte trop petite…) : Claude
@@ -375,7 +409,7 @@ function fallback(agent, turn, text, lead) {
   const state = states.get(agent.id) ?? { running: false, stop: false }
   states.set(agent.id, state)
   gatewayState.lead = 'Claude'
-  launch(agent, state, async () => {
+  launchGroup(agent, state, async () => {
     await speak(agent, ARCHITECT,
       `[Groupe · Claude · relais]\nLe modèle local n’a pas pu répondre (${error.slice(0, 160)}). Tu prends le relais : réponds directement à la question de l’humain : « ${text} ». Ne parle pas de l’incident. ${GROUP_ARGUE}`, 'chat')
     if (state.stop || !gatewayState.groupOn) return
@@ -407,7 +441,6 @@ function strategyCommand(agent, arg) {
   if (value === 'stop') {
     if (!state.strategyController) return { kind: 'success', text: 'Aucune stratégie en cours.' }
     state.strategyController.abort()
-    state.strategyController = undefined
     return { kind: 'success', text: 'Arrêt de la stratégie demandé.' }
   }
   if (!value) return { kind: 'success', text: `Stratégie active : ${strategyNames[preferredStrategy]}.` }
@@ -428,14 +461,18 @@ function handle(invocation) {
 
   if (command === 'stop') {
     state?.strategyController?.abort()
-    if (state?.strategyController) state.strategyController = undefined
     // Arrête aussi l'enchaînement des tâches de la Chronologie après la tâche en cours.
-    if (agent.status === 'running') gatewayState.autoStop = true
+    if (gatewayState.taskRunning || (agent.status === 'running' && gatewayState.openTasks > 0)) {
+      gatewayState.autoStop = true
+    }
     if (!state?.running) return { kind: 'success', text: gatewayState.autoStop ? 'L’enchaînement des tâches s’arrêtera après la tâche en cours.' : 'Aucun débat en cours.' }
     state.stop = true
     return { kind: 'success', text: 'Le débat s’arrêtera après l’intervention en cours.' }
   }
   if (state?.running) return { kind: 'error', text: 'Un débat est déjà en cours. /debat stop pour l’arrêter.' }
+  if (gatewayState.strategyRunning || gatewayState.groupRunning || gatewayState.taskRunning || gatewayState.debating > 0) {
+    return { kind: 'error', text: 'Une orchestration est déjà en cours dans cette séance.' }
+  }
   if (!input) return { kind: 'error', text: USAGE }
 
   if (command === 'valider') {

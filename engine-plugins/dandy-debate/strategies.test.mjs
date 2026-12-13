@@ -1,6 +1,21 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { orchestrate } from './strategies.js'
+import { decideTurnPriority, orchestrate } from './strategies.js'
+
+test('priorité de tour : débat et orchestration active bloquent les autres modes', () => {
+  assert.equal(decideTurnPriority({ debating: true, strategy: 'swarm', groupOn: true }), 'debate')
+  assert.equal(decideTurnPriority({ orchestrationRunning: true, strategy: 'loop', groupOn: true }), 'busy')
+})
+
+test('stratégie non Solo remplace Tous et les demandes explicites au groupe', () => {
+  assert.equal(decideTurnPriority({ strategy: 'vote', groupOn: true, explicitToAll: true }), 'strategy')
+  assert.equal(decideTurnPriority({ strategy: 'solo', groupOn: true }), 'group')
+  assert.equal(decideTurnPriority({ strategy: 'solo', explicitToAll: true }), 'group')
+})
+
+test('Chronologie et outils gardent la priorité sur les stratégies', () => {
+  assert.equal(decideTurnPriority({ strategy: 'swarm', groupOn: true, timeline: true }), 'timeline')
+})
 
 const participantList = [{ model: 'main' }, { model: 'aux' }, { model: 'third' }]
 const fake = (answers) => {

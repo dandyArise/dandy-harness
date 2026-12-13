@@ -3,10 +3,12 @@
 // Le moteur les voit comme deux fournisseurs ordinaires, donc chaque réponse est un vrai
 // message de la conversation, avec sa source (et son badge).
 //
-// Économie de jetons (Claude et Codex sont limités, LM Studio ne l'est pas) :
-// - aucune consigne système du moteur (date, dossier, outils…) n'est transmise ;
-// - seuls la consigne et les derniers messages passent ; le reste du fil est résumé par
-//   le modèle local (LM Studio) ;
+// Politique de contexte (Claude et Codex sont limités, LM Studio ne l'est pas) :
+// - aucune consigne système/développeur du moteur (date, dossier, outils…) n'est transmise ;
+// - en discussion, le prompt contient la demande, les dernières réponses du tour et jusqu'à
+//   six messages antérieurs en extraits ; aucun résumé local n'est produit dans ce mode ;
+// - en débat/revue, les trois derniers messages sont repris et les précédents sont résumés
+//   par le modèle local configuré dans LM Studio (Qwen par défaut) ;
 // - `claude -p` tourne avec un prompt système court, sans MCP, sans skills, et sans outils
 //   hors débat ou revue.
 import { spawn } from 'node:child_process'
@@ -24,11 +26,11 @@ const MODELS = [
 
 const LMSTUDIO = (process.env.DANDY_LMSTUDIO_URL || 'http://127.0.0.1:1234').replace(/\/$/, '')
 const SUMMARY_MODEL = process.env.DANDY_SUMMARY_MODEL || 'qwen/qwen4-35b-a3b'
-const KEEP_RECENT = 3 // messages repris tels quels avant la consigne
-const RECENT_MAX_CHARS = 6000
-const HISTORY_TURNS = 6 // discussion : échanges antérieurs repris en extraits
-const HISTORY_MAX_CHARS = 300
-const HUMAN_WHOLE = 2 // derniers messages de l'humain repris en entier dans l'historique
+const KEEP_RECENT = 3 // débat/revue : messages récents repris avant la consigne
+const RECENT_MAX_CHARS = 6000 // limite par section de message, pas une limite de taille totale du prompt
+const HISTORY_TURNS = 6 // discussion : messages antérieurs individuels, pas des échanges complets
+const HISTORY_MAX_CHARS = 300 // longueur max des anciens messages hors demandes humaines retenues
+const HUMAN_WHOLE = 2 // deux demandes humaines antérieures, chacune limitée à 6000 caractères
 const CLAUDE_SYSTEM = 'You are Claude, taking part in a conversation with a human and other AI agents. Follow the instruction in the user message. Take on a role only if the human or the instruction gives you one; never ask for a role. Answer in French, directly and concisely. Do not mention the date, time or working directory unless the task needs them.'
 
 /** Contexte partagé avec la commande /debat (même processus). */
@@ -44,6 +46,10 @@ export const gatewayState = {
   autoStop: false,
   /** Débats en cours (/debat, relancer, valider), lu par l'app pour colorer « Débattre ». */
   debating: 0,
+  strategyRunning: false,
+  strategyStep: '',
+  taskRunning: false,
+  groupRunning: false,
   openTasks: 0,
   /** Interrupteur « Tous » (mode groupe), lu par l'app. */
   groupOn: true,
@@ -138,8 +144,8 @@ function speakerOf(instruction) {
   return m?.[1]
 }
 
-/** Discussion : le dernier message de l'humain et le dernier message de chaque autre agent,
- * rien d'autre (ni historique, ni résumé). `self` : l'agent appelé, exclu. */
+/** Discussion : demande humaine actuelle, dernière réponse de chaque autre agent du tour,
+ * et extraits bornés des messages antérieurs. `self` : l'agent appelé, exclu. */
 function chatPrompt(messages, self) {
   const turns = cleanTurns(messages)
   const instruction = turns.pop()
@@ -156,10 +162,10 @@ function chatPrompt(messages, self) {
     else if (m.role === 'assistant') last.set(speaker, m.text)
   }
   last.delete(self)
-  // Historique court : les derniers échanges avant ce message, une ligne chacun, sans les
-  // consignes du plugin (quelques centaines de jetons au plus).
-  // Les deux derniers messages de l'humain restent entiers (sa demande, sa spec) ; les
-  // réponses des agents sont réduites à un extrait.
+  // Historique court : jusqu'à six messages individuels avant la demande humaine actuelle,
+  // sans les consignes du plugin ni les résultats d'outils. Les deux demandes humaines
+  // antérieures les plus récentes sont gardées jusqu'à 6000 caractères ; les autres extraits
+  // sont limités à 300 caractères.
   const kept = turns.slice(0, Math.max(start, 0)).filter((m) => !own(m) && m.role !== 'tool').slice(-HISTORY_TURNS)
   let whole = HUMAN_WHOLE
   for (let i = kept.length - 1; i >= 0; i--) if (kept[i].role === 'user' && whole-- > 0) kept[i].whole = true
@@ -175,6 +181,8 @@ function chatPrompt(messages, self) {
     const done = pastResults(messages).slice(-AUTO_RESULTS)
     if (done.length) parts.push(`### RÉSULTATS DES TÂCHES DE LA CHRONOLOGIE\n${done.map((r) => `#### ${r.title}\n${clip(r.text, RESULT_MAX_CHARS)}`).join('\n\n')}`)
   }
+  // Seul le bloc HUMAIN est coupé ici. La consigne du plugin est ajoutée entière et peut
+  // répéter la question : ces plafonds ne limitent donc pas la taille totale du prompt.
   if (!direct && start < turns.length) parts.push(`### HUMAIN\n${clip(turns[start].text, RECENT_MAX_CHARS)}`)
   for (const [agent, text] of last) parts.push(`### ${agent.toUpperCase()}\n${clip(text, RECENT_MAX_CHARS)}`)
   parts.push(`### CONSIGNE\n${instruction.text}${budget()}${direct ? toolHint : ''}`)
@@ -594,6 +602,12 @@ async function workStep(body, who, { resume = false } = {}) {
   return { ...result, text: worker === who ? text : `**${self}** · ${text}`, toolCalls: [toolCall(WORK_CALL, 'timeline_tasks', { tasks: [patch] })] }
 }
 
+async function runTaskStep(body, who, options) {
+  gatewayState.taskRunning = true
+  try { return await workStep(body, who, options) }
+  finally { gatewayState.taskRunning = false }
+}
+
 /** Suspension demandée depuis la Chronologie : les tâches actives passent en pause. */
 function pauseStep(body) {
   const active = workState(body.messages).leaves.filter((t) => t.status === 'active')
@@ -706,7 +720,7 @@ async function completions(req, res, body) {
     const ours = calls.some((c) => c.id?.startsWith(WORK_CALL) || c.id?.startsWith(PLAN_CALL))
     if (AUTO && ours) {
       const resume = RESUME_ASK.test(workState(body.messages).human)
-      return guard(() => workStep(body, who, { resume }))
+      return guard(() => runTaskStep(body, who, { resume }))
     }
     return answer({ text: calls.some((c) => c.id?.startsWith(PAUSE_CALL)) ? 'Travail suspendu.' : 'Chronologie mise à jour.', input: 0, output: 0 })
   }
@@ -715,7 +729,7 @@ async function completions(req, res, body) {
   if (lastTurn?.role === 'user' && (CONTROL.test(lastTurn.text) || TASKS_ORDER.test(lastTurn.text))) {
     if (/suspendez|pause the|Suspend/i.test(lastTurn.text)) return answer(pauseStep(body))
     gatewayState.autoStop = false
-    return guard(() => workStep(body, who, { resume: true }))
+    return guard(() => runTaskStep(body, who, { resume: true }))
   }
   const offered = new Set((body.tools || []).map((t) => t?.function?.name))
   toolHint = gatewayState.mode === 'chat' && TIMELINE_TOOLS.every((n) => offered.has(n)) ? TOOL_HINT : ''
@@ -751,7 +765,7 @@ export function startGateway(port, logger) {
     req.on('data', (d) => { chunks.push(d) })
     req.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8')
-      if (req.method === 'GET' && req.url.startsWith('/usage')) return sendJson(res, 200, { ...gatewayState.usage, groupOn: gatewayState.groupOn, debating: gatewayState.debating > 0, strategy: gatewayState.strategy || 'solo' })
+      if (req.method === 'GET' && req.url.startsWith('/usage')) return sendJson(res, 200, { ...gatewayState.usage, groupOn: gatewayState.groupOn, groupSuppressed: gatewayState.strategy !== 'solo', debating: gatewayState.debating > 0, strategy: gatewayState.strategy || 'solo', strategyRunning: gatewayState.strategyRunning, strategyStep: gatewayState.strategyStep, taskRunning: gatewayState.taskRunning, groupRunning: gatewayState.groupRunning })
       if (req.method === 'GET' && req.url.startsWith('/v1/models')) {
         return sendJson(res, 200, { object: 'list', data: MODELS.map((m) => ({ ...m, object: 'model' })) })
       }

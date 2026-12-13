@@ -18,6 +18,9 @@
       background: color-mix(in srgb, #e8875b 14%, transparent);
     }
     .dh-debate-bar .dh-strategy { font: 12px system-ui, sans-serif; color: inherit; background: transparent; padding: 3px 7px; border-radius: 999px; }
+    .dh-debate-bar .dh-strategy-wrap { display: inline-flex; align-items: center; gap: 4px; font: 12px system-ui, sans-serif; opacity: .85; }
+    .dh-debate-bar .dh-strategy-label { opacity: .7; }
+    .dh-debate-bar .dh-all[aria-disabled="true"] { opacity: .42; cursor: not-allowed; }
     .dh-debate-bar .dh-hint { font: 12px system-ui, sans-serif; opacity: .55; }
     .dh-debate-bar .dh-usage { margin-left: auto; font: 11px system-ui, sans-serif; opacity: .6; }
     .dh-usage b { font-weight: 600; }
@@ -95,6 +98,7 @@
         submit(`/debat ${text}`);
       }, { title: 'Le PO et Claude débattent du texte saisi (3 tours max), puis le PO rédige la spec' });
       const all = button('Tous', (b) => {
+        if (b.getAttribute('aria-disabled') === 'true') return;
         const on = b.getAttribute('aria-pressed') !== 'true';
         b.setAttribute('aria-pressed', String(on));
         groupOn = on;
@@ -102,8 +106,8 @@
       }, { title: 'Discussion de groupe dans toutes les séances : le lead répond, Claude objecte, le lead conclut par une décision' });
       const strategy = document.createElement('select');
       strategy.className = 'dh-strategy';
-      strategy.setAttribute('aria-label', 'Stratégie de réponse');
-      strategy.title = 'Choisir la stratégie appliquée aux prochains tours';
+      strategy.setAttribute('aria-label', 'Stratégie');
+      strategy.title = 'Une stratégie non Solo remplace la discussion Tous pour ce tour';
       for (const [value, label, title] of [
         ['solo', 'Solo · 1 appel', 'Réponse directe du modèle de séance'],
         ['loop', 'Loop · 2 appels', 'Réponse puis relecture et correction'],
@@ -120,20 +124,25 @@
       strategy.addEventListener('change', () => submit(`/strategie ${strategy.value}`));
       debate.className = 'dh-debate';
       all.className = 'dh-all';
-      const stop = button('Stop', () => submit('/debat stop'), { title: 'Arrête le débat après l’intervention en cours' });
+      const stop = button('Stop', () => submit('/debat stop'), { title: 'Arrête l’orchestration en cours' });
       stop.className = 'dh-stop';
       const hint = document.createElement('span');
       hint.className = 'dh-hint';
       const usage = document.createElement('span');
       usage.className = 'dh-usage';
       usage.title = 'Jetons consommés depuis le lancement de l’app (entrée + sortie)';
-      bar.append(debate, all, strategy, stop, hint, usage);
+      const strategyWrap = document.createElement('label');
+      strategyWrap.className = 'dh-strategy-wrap';
+      const strategyLabel = document.createElement('span');
+      strategyLabel.className = 'dh-strategy-label';
+      strategyLabel.textContent = 'Stratégie';
+      strategyWrap.append(strategyLabel, strategy);
+      bar.append(debate, all, strategyWrap, stop, hint, usage);
       host.insertBefore(bar, card);
     }
     bar.querySelector('.dh-all')?.setAttribute('aria-pressed', String(groupOn));
-    // Stop n'a de sens que dans une séance qui contient un débat.
     const stop = bar.querySelector('.dh-stop');
-    if (stop) stop.hidden = !document.querySelector('[data-dh-internal^="Débat"]');
+    if (stop && !bar.dataset.usageBusy) stop.hidden = !document.querySelector('[data-dh-internal^="Débat"]');
   };
 
   const refresh = () => {
@@ -229,8 +238,20 @@
       const strategyMenu = document.querySelector('.dh-debate-bar .dh-strategy');
       if (u.strategy && strategyMenu) strategyMenu.value = u.strategy;
       document.querySelector('.dh-debate-bar .dh-all')?.setAttribute('aria-pressed', String(groupOn));
+      const all = document.querySelector('.dh-debate-bar .dh-all');
+      if (all) {
+        all.setAttribute('aria-disabled', String(u.groupSuppressed === true));
+        all.title = u.groupSuppressed === true ? 'Inactif pour ce tour : une stratégie non Solo remplace la discussion Tous' : 'Discussion de groupe dans toutes les séances';
+      }
       // « Débattre » en couleur tant qu'un débat (ou son implémentation) est en cours.
       document.querySelector('.dh-debate-bar .dh-debate')?.setAttribute('aria-pressed', String(u.debating === true));
+      const busy = u.debating === true || u.strategyRunning === true || u.taskRunning === true || u.groupRunning === true;
+      const bar = document.querySelector('.dh-debate-bar');
+      if (bar) bar.dataset.usageBusy = String(busy);
+      const stop = document.querySelector('.dh-debate-bar .dh-stop');
+      if (stop) stop.hidden = !busy;
+      const hint = document.querySelector('.dh-debate-bar .dh-hint');
+      if (hint && u.strategyRunning) { hint.textContent = `⏳ ${u.strategyStep || 'Stratégie en cours'}`; hint.dataset.strategy = '1'; } else if (hint?.dataset.strategy) { hint.textContent = ''; delete hint.dataset.strategy; }
       const part = (name, color, x) => `<b style="color:${color}">${name}</b> ${fmt(x.input + x.output)}`;
       // LLM local : nom de la famille du modèle réellement utilisé (« Qwen », « Gemma »…),
       // ou « Local » tant qu'aucune réponse n'a été comptée.

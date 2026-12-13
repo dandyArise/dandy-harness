@@ -1,5 +1,15 @@
 const STRATEGIES = new Set(['solo', 'loop', 'swarm', 'vote', 'verifier'])
 
+/** Décide quel orchestrateur peut traiter un tour, sans dépendre du moteur. */
+export function decideTurnPriority({ debating = false, orchestrationRunning = false, strategy = 'solo', groupOn = false, explicitToAll = false, timeline = false } = {}) {
+  if (debating) return 'debate'
+  if (orchestrationRunning) return 'busy'
+  if (timeline) return 'timeline'
+  if (strategy !== 'solo') return 'strategy'
+  if (groupOn || explicitToAll) return 'group'
+  return 'solo'
+}
+
 const cancelled = (signal) => signal?.aborted === true
 const normalize = (text) => String(text ?? '').trim().toLocaleLowerCase('fr').replace(/\s+/g, ' ').replace(/^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu, '')
 
