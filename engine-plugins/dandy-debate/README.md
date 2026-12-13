@@ -6,8 +6,10 @@ Le PO (le modèle choisi dans la séance, par exemple Qwen via LM Studio) et l'a
 Dans l'app, tout se fait sans taper de commande (script `src/debate-ui.js`) :
 
 - **Débattre**, au-dessus du champ de saisie, lance un débat sur le texte saisi.
-- **Tous** (actif par défaut) : le modèle de la séance répond, Claude objecte, le modèle de la séance conclut par une décision. Aucun rôle n'est imposé : tu les attribues dans ton message si tu veux. Les réponses restent courtes (quelques phrases).
-  Sans l'interrupteur, Claude répond quand tu t'adresses à tous (« à tous », « @claude »).
+- **Tous** (actif par défaut) : le modèle de la séance répond, Codex donne son avis de développeur en deux ou trois phrases, Claude objecte, le modèle de la séance révise, Claude clôt par une décision. Aucun rôle n'est imposé : tu les attribues dans ton message si tu veux. Les réponses restent courtes (quelques phrases). Le dernier agent à parler clôt la discussion ; sous la clôture, des boutons permettent de continuer, ou de faire conclure par Claude ou Codex (prompt de dev ou avis final). En commande : `/groupe continuer`, `/groupe clore claude|codex dev|avis`.
+  Sans modèle local : choisis **Claude Code** ou **Codex** dans le sélecteur de modèle. Ce modèle répond, l'autre agent réagit (accords, objection), puis le premier clôt par une décision. Pour une salutation, l'autre agent répond en une phrase. Pour `/debat`, le modèle choisi est le PO ; si c'est Claude, Codex devient l'architecte. Les résumés faits par LM Studio sont alors simplement omis.
+  Si le modèle local échoue (déchargé dans LM Studio, fenêtre de contexte trop petite…), Claude prend le relais pour ce message, la discussion continue avec Codex, et la séance reste sur Claude.
+  Sans l'interrupteur, Codex et Claude répondent quand tu t'adresses à tous (« à tous », « @claude », « @codex »).
 - **Stop** arrête un débat en cours.
 - Sous la spec du PO, **Valider la spec** et **Relancer le débat**.
 - Les consignes internes du débat sont repliées en une ligne (« Débat · tour 1/3 · PO »).
@@ -25,8 +27,8 @@ Les commandes restent disponibles en secours :
 Claude et Codex passent par une passerelle locale compatible OpenAI (`gateway.js`,
 `127.0.0.1:18701`, port modifiable par `DANDY_DEBATE_PORT`) qui appelle `claude -p` et
 `codex exec`. Les réponses portent donc la source `claude-cli/claude` ou `codex-cli/codex`.
-Codex tourne en `read-only`, sauf pendant `/debat valider` où il passe en `workspace-write`.
-Le modèle Codex se règle avec `DANDY_CODEX_MODEL` (défaut `gpt-6.1-terra`).
+Codex tourne en `read-only`, sauf pendant `/debat valider` où il passe en `workspace-write`. En débat (avis, spec), Codex garde ses outils de lecture mais tourne lui aussi avec le `CODEX_HOME` dédié, sans `~/.codex/AGENTS.md` ni skills utilisateur ; l'implémentation (`/debat valider`) et le Mode Claudex gardent la config complète.
+Le modèle Codex se règle avec `DANDY_CODEX_MODEL` (défaut `gpt-6-luna`), l'effort avec `DANDY_CODEX_EFFORT` (défaut `low`). En discussion, Codex tourne hors du dossier de projet, comme Claude.
 
 ## Économie de jetons
 
@@ -39,7 +41,7 @@ LM Studio n'a pas de limite, Claude et Codex en ont. La passerelle n'envoie donc
   (lecture du code seulement pendant un débat, `git diff` pendant une revue).
 
 Mesuré : environ 42 500 jetons d'entrée par réponse de Claude avant, environ 1 500 après.
-En mode groupe, Claude répond à une salutation en une phrase (≈1,5K jetons), sans lancer d'échange argumenté.
+En mode groupe, Claude puis Codex répondent à une salutation en une phrase chacun. En discussion, chaque agent ne reçoit que le dernier message de l'humain, le dernier message de chacun des autres agents et sa consigne : ni historique, ni résumé. `codex exec` y tourne avec une consigne courte, sans outils ni contexte injecté (skills, MCP/apps, environnement, permissions), et avec un `CODEX_HOME` dédié (`~/.dandy-harness/codex-home`) qui évite `~/.codex/AGENTS.md` ; seul `auth.json` y est recopié, et rapporté si Codex renouvelle le jeton. Mesuré pour une salutation : Codex ≈20K → ≈2,1K jetons d'entrée, Claude ≈1,2K (dont ≈0,9K fixes de `claude -p`).
 Le compteur « Claude · Codex » à droite des boutons totalise les jetons depuis le lancement.
 
 ## Installation dans le profil `data/profiles/web`
@@ -71,6 +73,15 @@ Le compteur « Claude · Codex » à droite des boutons totalise les jetons depu
      models:
        - id: codex
          name: Codex (développeur)
+   dandy-strategy:
+     displayName: Dandy Harness · Stratégie
+     api: openai-completions
+     baseURL: http://127.0.0.1:18701/v1
+     apiKeyEnv: LM_API_TOKEN
+     streamIdleTimeoutMs: 3600000
+     models:
+       - id: strategie
+         name: Stratégie
    ```
 
    Puis en fin de fichier :
@@ -88,7 +99,7 @@ Le compteur « Claude · Codex » à droite des boutons totalise les jetons depu
    New-Item -ItemType Junction -Path data\profiles\web\node_modules\@deepseek-ai\dsh-timeout -Target $env:DANDY_HARNESS_SOURCE\packages\util\timeout
    ```
 
-4. Relancer Dandy Harness. `GET http://127.0.0.1:18701/v1/models` doit lister `claude` et `codex`.
+4. Relancer Dandy Harness. `GET http://127.0.0.1:18701/v1/models` doit lister `claude`, `codex` et `strategie`.
 
 ## Mode Discussion (profil, recommandé par défaut)
 
@@ -129,3 +140,20 @@ un simple « hello » coûtait 12 000 à 15 000 jetons ; sans, environ 2 000. Da
 ```
 
 Pour coder, choisir Mode standard ou Mode Claudex dans le sélecteur de mode.
+
+## Chronologie (arbre de tâches)
+
+`claude -p` et `codex exec` n'ont pas les outils du moteur. Quand Claude ou Codex répond directement à l'humain en discussion, la passerelle leur décrit seulement `timeline_tree` et `timeline_tasks` (≈200 jetons) : pour un travail en plusieurs étapes, ils écrivent des lignes `TOOL …` que la passerelle transforme en appels d'outils, exécutés par le moteur.
+
+**Enchaînement automatique.** Une fois l'arbre créé, la passerelle fait réaliser les tâches une par une, dans le même tour. En mode « Tous », Claude et Codex se partagent l'arbre, une tâche sur deux (le modèle de la séance prend la première) ; sinon le modèle de la séance fait tout : elle passe la tâche en « active » (sans jeton), envoie au CLI la demande de l'humain, l'arbre et les deux derniers résultats, puis passe la tâche en « done » avec une note et le détail. Le panneau Chronologie suit à chaque étape. L'enchaînement s'arrête quand :
+
+Chaque tâche reçoit les résultats des tâches déjà faites dans la séance (8 au plus, tous arbres confondus) : un arbre de synthèse dispose des livrables du précédent. Une tâche qui produit un fichier (`.md`, export PDF, « workspace »…) revient à Codex, qui l'écrit dans le dossier de la séance avec le droit d'écriture (≈30K jetons, contre ≈2K pour une tâche sans fichier). Sous Windows, la passerelle réactive le bac à sable `elevated` de `~/.codex/config.toml`, sinon Codex refuse toute écriture (« blocked by policy ») ; cela vaut aussi pour `/debat valider`.
+
+- l'arbre est terminé ;
+- une tâche attend l'humain (le modèle répond `BESOIN HUMAIN : …`, la tâche passe en « blocked ») ;
+- une limite est atteinte : `DANDY_AUTO_MAX_TASKS` (8 tâches par tour) ou `DANDY_AUTO_TOKEN_BUDGET` (60 000 jetons) ;
+- l'humain clique sur Stop dans l'app (le CLI en cours est tué) ou tape `/debat stop` (arrêt après la tâche en cours).
+
+« Demander la reprise » dans la Chronologie, ou « Continuer » quand un arbre a des tâches ouvertes, relance l'enchaînement ; « Suspendre » met en pause les tâches actives. `DANDY_AUTO_CONTINUE=0` désactive l'enchaînement ; `DANDY_AUTO_WORDS` règle la longueur de chaque résultat (250 mots). Après un tour qui a planifié ou enchaîné des tâches, la discussion de groupe ne se relance pas.
+
+La passerelle ne renvoie jamais une réponse vide (sinon le moteur échoue avec `EMPTY_RESPONSE`). Dans l'historique des discussions, les deux derniers messages de l'humain restent entiers ; seules les réponses des agents sont réduites à un extrait.

@@ -17,6 +17,7 @@
       color: #e8875b; border-color: #e8875b;
       background: color-mix(in srgb, #e8875b 14%, transparent);
     }
+    .dh-debate-bar .dh-strategy { font: 12px system-ui, sans-serif; color: inherit; background: transparent; padding: 3px 7px; border-radius: 999px; }
     .dh-debate-bar .dh-hint { font: 12px system-ui, sans-serif; opacity: .55; }
     .dh-debate-bar .dh-usage { margin-left: auto; font: 11px system-ui, sans-serif; opacity: .6; }
     .dh-usage b { font-weight: 600; }
@@ -31,6 +32,9 @@
     .dh-spec-actions { display: flex; gap: 6px; margin: 8px 0 4px; }
     .dh-spec-actions button.dh-primary { color: #34d399; border-color: #34d399; }
     [data-dh-internal] > * { display: none !important; }
+    [data-dh-marker] { display: none !important; }
+    /* Discussion de groupe : les badges d'agent suffisent, pas de séparateur « Groupe · … ». */
+    [data-dh-internal^="Groupe"] { display: none !important; }
     [data-dh-internal]::before {
       content: attr(data-dh-internal); display: block; width: 100%; text-align: center;
       font: 500 11px/18px system-ui, sans-serif; letter-spacing: .03em; opacity: .5;
@@ -87,6 +91,7 @@
           return;
         }
         hint.textContent = '';
+        debate.setAttribute('aria-pressed', 'true');
         submit(`/debat ${text}`);
       }, { title: 'Le PO et Claude débattent du texte saisi (3 tours max), puis le PO rédige la spec' });
       const all = button('Tous', (b) => {
@@ -95,6 +100,25 @@
         groupOn = on;
         submit(`/groupe ${on ? 'on' : 'off'}`);
       }, { title: 'Discussion de groupe dans toutes les séances : le lead répond, Claude objecte, le lead conclut par une décision' });
+      const strategy = document.createElement('select');
+      strategy.className = 'dh-strategy';
+      strategy.setAttribute('aria-label', 'Stratégie de réponse');
+      strategy.title = 'Choisir la stratégie appliquée aux prochains tours';
+      for (const [value, label, title] of [
+        ['solo', 'Solo · 1 appel', 'Réponse directe du modèle de séance'],
+        ['loop', 'Loop · 2 appels', 'Réponse puis relecture et correction'],
+        ['swarm', 'Swarm · 4 appels', 'Trois réponses puis synthèse'],
+        ['vote', 'Vote · 3 appels', 'Trois réponses, majorité déterministe'],
+        ['verifier', 'Vérifier · 2 ou 3 appels', 'Contrôle puis correction si nécessaire'],
+      ]) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = label;
+        option.title = title;
+        strategy.appendChild(option);
+      }
+      strategy.addEventListener('change', () => submit(`/strategie ${strategy.value}`));
+      debate.className = 'dh-debate';
       all.className = 'dh-all';
       const stop = button('Stop', () => submit('/debat stop'), { title: 'Arrête le débat après l’intervention en cours' });
       stop.className = 'dh-stop';
@@ -103,7 +127,7 @@
       const usage = document.createElement('span');
       usage.className = 'dh-usage';
       usage.title = 'Jetons consommés depuis le lancement de l’app (entrée + sortie)';
-      bar.append(debate, all, stop, hint, usage);
+      bar.append(debate, all, strategy, stop, hint, usage);
       host.insertBefore(bar, card);
     }
     bar.querySelector('.dh-all')?.setAttribute('aria-pressed', String(groupOn));
@@ -114,6 +138,8 @@
 
   const refresh = () => {
     let afterSpec = false;
+    let afterGroup = false;
+    const closings = [];
     document.querySelectorAll('[data-chat-flow-kind]').forEach((node) => {
       const kind = node.getAttribute('data-chat-flow-kind');
       if (kind === 'user') {
@@ -124,8 +150,12 @@
           if (node.getAttribute('data-dh-internal') !== label) node.setAttribute('data-dh-internal', label);
         }
         afterSpec = !!m && /Spécification/.test(m[2]);
+        afterGroup = !!m && m[1] === 'Groupe';
         return;
       }
+      // Clôture d'une discussion de groupe (rubrique « Décision ») : suite ou conclusion.
+      if (afterGroup && kind === 'assistant-step' && node.getAttribute('data-chat-group-part') === 'response'
+        && /Décision/.test(node.textContent || '')) closings.push(node);
       if (!afterSpec || kind !== 'assistant-step' || node.getAttribute('data-chat-group-part') !== 'response') return;
       afterSpec = false;
       if (node.querySelector('.dh-spec-actions')) return;
@@ -138,6 +168,26 @@
       }, { title: 'Ajoute une consigne facultative, puis envoie' });
       actions.append(ok, again);
       node.appendChild(actions);
+    });
+    // Clôture d'une discussion de groupe (rubrique « Décision ») : seule la dernière porte
+    // les boutons de suite ou de conclusion.
+    const last = closings[closings.length - 1];
+    document.querySelectorAll('.dh-group-actions').forEach((el) => { if (el.parentElement !== last) el.remove(); });
+    if (last && !last.querySelector('.dh-group-actions')) {
+      const actions = document.createElement('div');
+      actions.className = 'dh-spec-actions dh-group-actions';
+      actions.append(
+        button('Continuer', () => submit('/groupe continuer'), { title: 'Un tour de discussion de plus' }),
+        button('Prompt de dev (Claude)', () => submit('/groupe clore claude dev'), { title: 'Claude rédige le prompt de développement pour Codex' }),
+        button('Avis final (Claude)', () => submit('/groupe clore claude avis'), { title: 'Claude donne l’avis final' }),
+        button('Prompt de dev (Codex)', () => submit('/groupe clore codex dev'), { title: 'Codex rédige le prompt de dev (selon son quota)' }),
+        button('Avis final (Codex)', () => submit('/groupe clore codex avis'), { title: 'Codex donne l’avis final (selon son quota)' }),
+      );
+      last.appendChild(actions);
+    }
+    // Ligne « ACCORD » : marqueur technique de fin d'échange, inutile à l'écran.
+    document.querySelectorAll('[data-chat-group-part="response"] p:not([data-dh-marker])').forEach((p) => {
+      if (/^\s*ACCORD\s*$/.test(p.textContent || '')) p.setAttribute('data-dh-marker', '');
     });
     addRetryArrows();
     ensureBar();
@@ -176,7 +226,11 @@
     try {
       const u = await (await fetch('http://127.0.0.1:18701/usage', { cache: 'no-store' })).json();
       groupOn = u.groupOn === true;
+      const strategyMenu = document.querySelector('.dh-debate-bar .dh-strategy');
+      if (u.strategy && strategyMenu) strategyMenu.value = u.strategy;
       document.querySelector('.dh-debate-bar .dh-all')?.setAttribute('aria-pressed', String(groupOn));
+      // « Débattre » en couleur tant qu'un débat (ou son implémentation) est en cours.
+      document.querySelector('.dh-debate-bar .dh-debate')?.setAttribute('aria-pressed', String(u.debating === true));
       const part = (name, color, x) => `<b style="color:${color}">${name}</b> ${fmt(x.input + x.output)}`;
       // LLM local : nom de la famille du modèle réellement utilisé (« Qwen », « Gemma »…),
       // ou « Local » tant qu'aucune réponse n'a été comptée.

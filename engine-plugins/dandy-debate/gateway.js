@@ -11,37 +11,71 @@
 //   hors débat ou revue.
 import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 const MODELS = [
   { id: 'claude', owned_by: 'claude-code-cli' },
   { id: 'codex', owned_by: 'codex-cli' },
+  { id: 'strategie', owned_by: 'dandy-debate' },
 ]
 
 const LMSTUDIO = (process.env.DANDY_LMSTUDIO_URL || 'http://127.0.0.1:1234').replace(/\/$/, '')
 const SUMMARY_MODEL = process.env.DANDY_SUMMARY_MODEL || 'qwen/qwen4-35b-a3b'
 const KEEP_RECENT = 3 // messages repris tels quels avant la consigne
 const RECENT_MAX_CHARS = 6000
-const CLAUDE_SYSTEM = 'You are one member of a small software team (PO, architect, developer, human decision-maker). Your role and task are given in the user message. Answer in French, directly and concisely. Do not mention the date, time or working directory unless the task needs them.'
+const HISTORY_TURNS = 6 // discussion : échanges antérieurs repris en extraits
+const HISTORY_MAX_CHARS = 300
+const HUMAN_WHOLE = 2 // derniers messages de l'humain repris en entier dans l'historique
+const CLAUDE_SYSTEM = 'You are Claude, taking part in a conversation with a human and other AI agents. Follow the instruction in the user message. Take on a role only if the human or the instruction gives you one; never ask for a role. Answer in French, directly and concisely. Do not mention the date, time or working directory unless the task needs them.'
 
 /** Contexte partagé avec la commande /debat (même processus). */
 export const gatewayState = {
   cwd: undefined,
   /** chat : aucun outil ; debate : lecture du code ; review : lecture + git diff. */
   mode: 'chat',
-  codexModel: process.env.DANDY_CODEX_MODEL || 'gpt-6.1-terra',
+  codexModel: process.env.DANDY_CODEX_MODEL || 'gpt-6-luna',
   codexSandbox: 'read-only',
+  /** Agent qui mène la séance (LM Studio, ou Claude / Codex choisis comme modèle). */
+  lead: 'LM Studio',
+  /** Enchaînement des tâches : arrêt demandé (/debat stop), tâches ouvertes de l'arbre. */
+  autoStop: false,
+  /** Débats en cours (/debat, relancer, valider), lu par l'app pour colorer « Débattre ». */
+  debating: 0,
+  openTasks: 0,
   /** Interrupteur « Tous » (mode groupe), lu par l'app. */
   groupOn: true,
+  strategyText: undefined,
   usage: {
     claude: { calls: 0, input: 0, output: 0 },
     codex: { calls: 0, input: 0, output: 0 },
     /** LLM local de la séance (LM Studio…), compté par le plugin ; model = dernier modèle vu. */
     local: { calls: 0, input: 0, output: 0, model: '' },
   },
+}
+
+/** Génération auxiliaire de stratégie, sans outils ni ajout au fil de la séance. */
+export async function generateStrategy(model, prompt, signal) {
+  if (signal?.aborted) throw Object.assign(new Error('Annulé'), { code: 'ABORTED' })
+  const lmModel = model.startsWith('lmstudio:') ? model.slice('lmstudio:'.length) : model
+  let output
+  if (model === 'claude') output = await askClaude(prompt, undefined, undefined, signal, 'chat')
+  else if (model === 'codex') output = await askCodex(prompt, undefined, signal, 'chat', 'read-only')
+  else {
+    const response = await fetch(`${LMSTUDIO}/v1/chat/completions`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: lmModel, messages: [{ role: 'user', content: prompt }] }), signal,
+    })
+    if (!response.ok) throw new Error(`LM Studio indisponible (${response.status})`)
+    const data = await response.json()
+    output = { text: String(data?.choices?.[0]?.message?.content ?? '').trim(), input: data.usage?.prompt_tokens ?? 0, output: data.usage?.completion_tokens ?? 0 }
+  }
+  const who = model === 'claude' ? 'claude' : model === 'codex' ? 'codex' : 'local'
+  addUsage(who, output)
+  if (who === 'local') gatewayState.usage.local.model = lmModel
+  return { text: output.text, usage: { inputTokens: output.input, outputTokens: output.output } }
 }
 
 function textOf(content) {
@@ -87,7 +121,8 @@ function cleanTurns(messages) {
   return (messages || [])
     .filter((m) => m.role !== 'system' && m.role !== 'developer')
     .map((m) => ({ role: m.role, text: textOf(m.content).trim() }))
-    .filter((m) => m.text && !/^Time sampled while preparing turn/.test(m.text))
+    // Notes du moteur : heure, changement de modèle (« [model changed: … »).
+    .filter((m) => m.text && !/^(Time sampled while preparing turn|\[model changed:|Current Timeline plan|Task progress checkpoint|<system-reminder>)/.test(m.text))
 }
 
 /** Suite d'une session Claude reprise : seulement les messages arrivés depuis son dernier tour. */
@@ -96,6 +131,91 @@ function deltaPrompt(turns) {
   parts.push(`### CONSIGNE\n${turns[turns.length - 1].text}${budget()}`)
   return parts.join('\n\n')
 }
+
+/** Auteur d'une consigne postée par le plugin : « [Groupe · Claude · …] » → Claude. */
+function speakerOf(instruction) {
+  const m = /^\[(?:Groupe|Débat)[^\]]*?·\s*(Claude|Codex|LM Studio)/.exec(instruction)
+  return m?.[1]
+}
+
+/** Discussion : le dernier message de l'humain et le dernier message de chaque autre agent,
+ * rien d'autre (ni historique, ni résumé). `self` : l'agent appelé, exclu. */
+function chatPrompt(messages, self) {
+  const turns = cleanTurns(messages)
+  const instruction = turns.pop()
+  if (!instruction) return ''
+  const own = (m) => m.role === 'user' && /^\[(Groupe|Débat)/.test(m.text)
+  // Réponse directe à l'humain (Claude ou Codex choisi comme modèle) : la consigne est son message.
+  const direct = instruction.role === 'user' && !own(instruction)
+  let start = turns.length
+  if (!direct) for (let i = turns.length - 1; i >= 0; i--) if (turns[i].role === 'user' && !own(turns[i])) { start = i; break }
+  const last = new Map() // agent -> dernier texte
+  let speaker = gatewayState.lead || 'LM Studio' // le modèle de la séance répond le premier à l'humain
+  for (const m of turns.slice(start + 1)) {
+    if (own(m)) speaker = speakerOf(m.text) ?? speaker
+    else if (m.role === 'assistant') last.set(speaker, m.text)
+  }
+  last.delete(self)
+  // Historique court : les derniers échanges avant ce message, une ligne chacun, sans les
+  // consignes du plugin (quelques centaines de jetons au plus).
+  // Les deux derniers messages de l'humain restent entiers (sa demande, sa spec) ; les
+  // réponses des agents sont réduites à un extrait.
+  const kept = turns.slice(0, Math.max(start, 0)).filter((m) => !own(m) && m.role !== 'tool').slice(-HISTORY_TURNS)
+  let whole = HUMAN_WHOLE
+  for (let i = kept.length - 1; i >= 0; i--) if (kept[i].role === 'user' && whole-- > 0) kept[i].whole = true
+  const history = kept.map((m) => m.whole
+    ? `- Humain : ${clip(m.text, RECENT_MAX_CHARS)}`
+    : `- ${m.role === 'user' ? 'Humain' : 'Agent'} : ${clip(m.text.replace(/\s+/g, ' '), HISTORY_MAX_CHARS)}`)
+  const parts = []
+  if (history.length) parts.push(`### ÉCHANGES PRÉCÉDENTS (extraits)\n${history.join('\n')}`)
+  // Demande qui porte sur le travail de l'arbre (rapport, synthèse, résultats…) : les
+  // résultats des tâches faites sont repris, sinon les agents disent ne pas les avoir.
+  const asked = direct ? instruction.text : turns[start]?.text ?? ''
+  if (ABOUT_RESULTS.test(`${asked}\n${instruction.text}`)) {
+    const done = pastResults(messages).slice(-AUTO_RESULTS)
+    if (done.length) parts.push(`### RÉSULTATS DES TÂCHES DE LA CHRONOLOGIE\n${done.map((r) => `#### ${r.title}\n${clip(r.text, RESULT_MAX_CHARS)}`).join('\n\n')}`)
+  }
+  if (!direct && start < turns.length) parts.push(`### HUMAIN\n${clip(turns[start].text, RECENT_MAX_CHARS)}`)
+  for (const [agent, text] of last) parts.push(`### ${agent.toUpperCase()}\n${clip(text, RECENT_MAX_CHARS)}`)
+  parts.push(`### CONSIGNE\n${instruction.text}${budget()}${direct ? toolHint : ''}`)
+  return parts.join('\n\n')
+}
+
+// ---- Arbre de tâches (Chronologie) --------------------------------------------------------
+// Claude et Codex passent par des CLI qui n'ont pas les outils du moteur. Pour qu'un travail
+// en plusieurs étapes crée quand même son arbre, la passerelle leur décrit en quelques lignes
+// les deux outils Timeline et convertit leurs lignes « TOOL … » en appels d'outils OpenAI,
+// que le moteur exécute. Les autres outils du moteur ne sont pas exposés (jetons).
+const TIMELINE_TOOLS = ['timeline_tree', 'timeline_tasks']
+let toolHint = ''
+const TOOL_HINT = `
+
+(Chronologie) Si la demande est un travail en plusieurs étapes, planifie-le dans la Chronologie : écris, au début de ta réponse, une ligne par appel, puis ta réponse normale. Compte comme travail en plusieurs étapes toute demande d'étude, d'analyse, de recherche, de comparaison, de rapport, de plan ou de livrable, même formulée en une phrase ; seule une question simple, une salutation ou une précision sur l'échange en cours n'en est pas un. S'il existe déjà un arbre pour ce sujet, n'en crée pas un autre.
+TOOL timeline_tree {"action":"start","title":"objectif en 2 à 5 mots","description":"but, 300 caractères max"}
+TOOL timeline_tasks {"tasks":[{"id":"etape-1","title":"…"},{"id":"etape-2","title":"…"}]}
+Pas d'« id » dans timeline_tree : l'app le crée. Les tâches seront ensuite réalisées une à une automatiquement : après les lignes TOOL, présente seulement le plan en une ou deux phrases. Pour une question simple, n'écris aucune ligne TOOL.`
+const TOOL_LINE = /^\s*TOOL\s+(timeline_tree|timeline_tasks)\s+(\{.*\})\s*$/gm
+
+/** Sépare les lignes « TOOL » de la réponse : appels d'outils valides, et texte restant. */
+function extractToolCalls(text) {
+  const calls = []
+  const rest = text.replace(TOOL_LINE, (line, name, json) => {
+    try {
+      const args = JSON.parse(json)
+      if (name === 'timeline_tree') {
+        delete args.id
+        if (typeof args.description === 'string' && args.description.length > 320) args.description = `${args.description.slice(0, 319)}…`
+      }
+      calls.push(toolCall(PLAN_CALL, name, args))
+      return ''
+    } catch { return line }
+  })
+  return { calls, rest: rest.replace(/\n{3,}/g, '\n\n').trim() }
+}
+
+/** Prompt selon le type d'intervention : discussion réduite au strict nécessaire. */
+const promptFor = (messages, apiKey, self) =>
+  gatewayState.mode === 'chat' ? chatPrompt(messages, self) : compactPrompt(messages, apiKey)
 
 async function compactPrompt(messages, apiKey) {
   const turns = cleanTurns(messages)
@@ -111,7 +231,7 @@ async function compactPrompt(messages, apiKey) {
   return parts.join('\n\n')
 }
 
-function run(command, args, { input, cwd, timeoutMs, env }) {
+function run(command, args, { input, cwd, timeoutMs, env, signal = gatewayState.signal }) {
   return new Promise((resolve) => {
     // Sous Windows, claude et codex sont des scripts .cmd : passage par le shell, arguments cités.
     const shell = process.platform === 'win32'
@@ -119,11 +239,17 @@ function run(command, args, { input, cwd, timeoutMs, env }) {
     const child = spawn(command, argv, { cwd, shell, windowsHide: true, env: env ?? process.env })
     let out = ''
     let err = ''
-    const timer = setTimeout(() => child.kill(), timeoutMs)
+    // Arrêt (délai, ou bouton Stop de l'app) : sous Windows, tuer tout l'arbre (cmd → node).
+    const kill = () => {
+      if (shell && child.pid) spawn('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true })
+      else child.kill()
+    }
+    const timer = setTimeout(kill, timeoutMs)
+    signal?.addEventListener('abort', kill, { once: true })
     child.stdout.on('data', (d) => { out += d })
     child.stderr.on('data', (d) => { err += d })
     child.on('error', (e) => { err += String(e) })
-    child.on('close', (code) => { clearTimeout(timer); resolve({ code, out, err }) })
+    child.on('close', (code) => { clearTimeout(timer); signal?.removeEventListener('abort', kill); resolve({ code, out, err }) })
     child.stdin.end(input)
   })
 }
@@ -141,56 +267,130 @@ const MAX_RESUMED_CALLS = 30
 const claudeSessions = new Map() // `${séance}|${modèle}` -> { id, sent, calls }
 
 const CLAUDE_TOOLS = {
-  // Salutation : modèle le plus léger, une phrase suffit.
-  greet: { tools: '', model: process.env.DANDY_GREET_MODEL || 'haiku' },
+  greet: { tools: '' },
   chat: { tools: '' },
   debate: { tools: 'Read,Grep,Glob' },
   review: { tools: 'Read,Grep,Glob,Bash', allowed: 'Bash(git diff:*),Bash(git status:*),Bash(git log:*)' },
 }
 
-async function askClaude(prompt, cwd, resumeId) {
+/** Arguments du CLI claude : appel minimal, outils et modèle selon le type d'intervention. */
+function claudeArgs(systemFile, sessionId, resume) {
+  const mode = CLAUDE_TOOLS[gatewayState.mode] ?? CLAUDE_TOOLS.chat
+  const args = ['-p', '--output-format', 'json', '--system-prompt-file', systemFile,
+    '--strict-mcp-config', '--disable-slash-commands', '--setting-sources', '', '--tools', mode.tools]
+  if (mode.allowed) args.push('--allowedTools', mode.allowed)
+  // Toujours Opus en effort bas (choix de l'utilisateur), réglable par variables d'environnement.
+  args.push('--model', process.env.DANDY_CLAUDE_MODEL || 'opus', '--effort', process.env.DANDY_CLAUDE_EFFORT || 'low')
+  args.push(resume ? '--resume' : '--session-id', sessionId)
+  return args
+}
+
+/** Résultat JSON de claude -p : texte, jetons (cache compris), coût et session. */
+function parseClaudeResult(r, sessionId) {
+  let data
+  try { data = JSON.parse(r.out) } catch {}
+  if (r.code !== 0 || !data || data.is_error) {
+    throw new Error(`claude -p a échoué (${r.code}) : ${String(data?.result || r.err || r.out).slice(-800)}`)
+  }
+  const u = data.usage || {}
+  const input = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0)
+  return {
+    text: String(data.result || '').trim(), input, output: u.output_tokens || 0,
+    cost: Number(data.total_cost_usd) || 0, cacheRead: u.cache_read_input_tokens || 0,
+    sessionId: data.session_id || sessionId,
+  }
+}
+
+const NO_PROJECT_MODES = new Set(['greet', 'chat'])
+
+async function askClaude(prompt, cwd, resumeId, signal, mode = gatewayState.mode) {
   const dir = mkdtempSync(join(tmpdir(), 'dandy-claude-'))
   try {
     const system = join(dir, 'system.txt')
     writeFileSync(system, CLAUDE_SYSTEM)
-    const mode = CLAUDE_TOOLS[gatewayState.mode] ?? CLAUDE_TOOLS.chat
-    const args = ['-p', '--output-format', 'json', '--system-prompt-file', system,
-      '--strict-mcp-config', '--disable-slash-commands', '--setting-sources', '', '--tools', mode.tools]
-    if (mode.allowed) args.push('--allowedTools', mode.allowed)
-    if (mode.model) args.push('--model', mode.model)
     const sessionId = resumeId ?? randomUUID()
-    args.push(resumeId ? '--resume' : '--session-id', sessionId)
-    const cap = OUTPUT_CAP[gatewayState.mode] ?? OUTPUT_CAP.chat
-    const r = await run('claude', args, {
-      input: prompt, cwd, timeoutMs: 15 * 60_000,
-      env: { ...process.env, CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(cap) },
+    const cap = OUTPUT_CAP[mode] ?? OUTPUT_CAP.chat
+    const r = await run('claude', claudeArgs(system, sessionId, Boolean(resumeId)), {
+      // Discussion (salutation, échange libre) : aucun dossier de projet, Claude répond au
+      // message sans se croire dans un dépôt. Débat et revue lisent le code du dossier.
+      input: prompt, cwd: NO_PROJECT_MODES.has(mode) ? dir : cwd, timeoutMs: 15 * 60_000,
+      env: { ...process.env, CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(cap) }, signal,
     })
-    let data
-    try { data = JSON.parse(r.out) } catch {}
-    if (r.code !== 0 || !data || data.is_error) {
-      throw new Error(`claude -p a échoué (${r.code}) : ${String(data?.result || r.err || r.out).slice(-800)}`)
-    }
-    const u = data.usage || {}
-    const input = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0)
-    return {
-      text: String(data.result || '').trim(), input, output: u.output_tokens || 0,
-      cost: Number(data.total_cost_usd) || 0, cacheRead: u.cache_read_input_tokens || 0,
-      sessionId: data.session_id || sessionId,
-    }
+    return parseClaudeResult(r, sessionId)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 }
 
-async function askCodex(prompt, cwd) {
+const CODEX_CHAT_SYSTEM = 'Tu es Codex, le développeur d’une équipe (l’humain, LM Studio, Claude). Réponds directement, brièvement, en français, sans outil.'
+const CODEX_CHAT_LEAN = [
+  // Outils
+  'features.shell_tool=false', 'features.unified_exec=false', 'web_search="disabled"',
+  // Contexte injecté
+  'skills.include_instructions=false', 'skills.bundled.enabled=false',
+  'include_permissions_instructions=false', 'include_environment_context=false',
+  'include_apps_instructions=false', 'include_collaboration_mode_instructions=false', 'agents.enabled=false',
+  ...['multi_agent', 'memories', 'apps', 'plugins', 'image_generation', 'goals', 'skill_search', 'browser_use',
+    'computer_use', 'tool_suggest', 'remote_plugin', 'in_app_browser', 'sleep_tool', 'code_mode_host', 'hooks']
+    .map((f) => `features.${f}=false`),
+].flatMap((c) => ['-c', c])
+
+// Dossier Codex dédié aux discussions : sans ~/.codex/AGENTS.md (≈2,3K jetons) ni skills
+// utilisateur, que la CLI charge toujours depuis CODEX_HOME. Seule la connexion est partagée :
+// auth.json est recopié avant l'appel, puis rapporté si Codex a renouvelé le jeton (sinon le
+// jeton de ~/.codex deviendrait périmé après rotation).
+const MAIN_CODEX_HOME = process.env.CODEX_HOME || join(homedir(), '.codex')
+const LEAN_CODEX_HOME = join(homedir(), '.dandy-harness', 'codex-home')
+const mtime = (f) => { try { return statSync(f).mtimeMs } catch { return 0 } }
+function leanCodexHome() {
+  mkdirSync(LEAN_CODEX_HOME, { recursive: true })
+  const main = join(MAIN_CODEX_HOME, 'auth.json')
+  const lean = join(LEAN_CODEX_HOME, 'auth.json')
+  if (mtime(main) > mtime(lean) || !mtime(lean)) copyFileSync(main, lean)
+  return LEAN_CODEX_HOME
+}
+function syncCodexAuthBack() {
+  const main = join(MAIN_CODEX_HOME, 'auth.json')
+  const lean = join(LEAN_CODEX_HOME, 'auth.json')
+  try {
+    if (mtime(lean) > mtime(main) && readFileSync(lean, 'utf8') !== readFileSync(main, 'utf8')) copyFileSync(lean, main)
+  } catch {}
+}
+
+async function askCodex(prompt, cwd, signal, mode = gatewayState.mode, sandbox = gatewayState.codexSandbox) {
   const dir = mkdtempSync(join(tmpdir(), 'dandy-codex-'))
   const last = join(dir, 'last.txt')
+  let env
   try {
-    const args = ['exec', '--json', '--skip-git-repo-check', '-m', gatewayState.codexModel,
-      '--sandbox', gatewayState.codexSandbox, '--output-last-message', last]
+    // Config utilisateur ignorée (MCP, plugins : moins de jetons) et session non conservée.
+    const args = ['exec', '--json', '--ignore-user-config', '--ephemeral', '--skip-git-repo-check', '-m', gatewayState.codexModel,
+      '--sandbox', sandbox, '--output-last-message', last,
+      // Sans config utilisateur, l'effort réglé dans config.toml ne s'applique plus.
+      '-c', `model_reasoning_effort="${process.env.DANDY_CODEX_EFFORT || 'low'}"`]
+    // Discussion : codex exec injecte d'office ≈15K jetons de contexte (consigne système,
+    // liste des skills, outils, MCP/apps, multi-agent, environnement). On ne garde qu'une
+    // consigne courte, sans outils ni contexte injecté. Débat et revue gardent tout.
+    if (NO_PROJECT_MODES.has(mode)) {
+      const instructions = join(dir, 'instructions.txt')
+      writeFileSync(instructions, CODEX_CHAT_SYSTEM)
+      args.push('-c', `model_instructions_file="${instructions.replaceAll('\\', '/')}"`, ...CODEX_CHAT_LEAN)
+      env = { ...process.env, CODEX_HOME: leanCodexHome() }
+    } else if (mode === 'debate' && sandbox === 'read-only') {
+      // Débat (avis, spec) : outils de lecture gardés, mais sans ~/.codex/AGENTS.md ni skills
+      // utilisateur (choix de l'humain). L'implémentation (/debat valider) les garde.
+      env = { ...process.env, CODEX_HOME: leanCodexHome() }
+    }
+    // Sans config utilisateur, le bac à sable Windows de ~/.codex/config.toml ne s'applique
+    // plus et toute écriture est refusée (« blocked by policy »).
+    if (process.platform === 'win32' && sandbox !== 'read-only') args.push('-c', `windows.sandbox="${process.env.DANDY_CODEX_WIN_SANDBOX || 'elevated'}"`)
     if (cwd) args.push('-C', cwd)
     args.push('-')
-    const r = await run('codex', args, { input: prompt, cwd, timeoutMs: 30 * 60_000 })
+    let r
+    try {
+      r = await run('codex', args, { input: prompt, cwd, timeoutMs: 30 * 60_000, env, signal })
+    } finally {
+      if (env) syncCodexAuthBack()
+    }
     let text = ''
     try { text = readFileSync(last, 'utf8').trim() } catch {}
     let input = 0
@@ -213,53 +413,246 @@ async function askCodex(prompt, cwd) {
   }
 }
 
+// ---- Enchaînement des tâches ------------------------------------------------------------
+// Une fois l'arbre créé (ou sur « Demander la reprise » / « Continuer »), la passerelle fait
+// travailler le modèle de la séance tâche après tâche, dans le même tour du moteur : elle
+// marque la tâche « active », fait réaliser la tâche par Claude ou Codex, la marque « done »
+// (ou « blocked » si l'humain doit répondre), et recommence quand le moteur lui rend le
+// résultat de l'outil. Arrêt : arbre fini, tâche qui attend l'humain, limite atteinte
+// (DANDY_AUTO_MAX_TASKS, DANDY_AUTO_TOKEN_BUDGET), bouton Stop de l'app ou /debat stop.
+const AUTO = process.env.DANDY_AUTO_CONTINUE !== '0'
+const AUTO_MAX_TASKS = Number(process.env.DANDY_AUTO_MAX_TASKS || 8)
+const AUTO_TOKEN_BUDGET = Number(process.env.DANDY_AUTO_TOKEN_BUDGET || 60000)
+const AUTO_WORDS = Number(process.env.DANDY_AUTO_WORDS || 250)
+const AUTO_RESULTS = 8 // résultats précédents repris dans la consigne d'une tâche
+const RESULT_MAX_CHARS = 2500
+const ABOUT_RESULTS = /rapport|synth[eè]se|r[ée]sultat|livrable|t[aâ]che|arbre|extrait|chronologie|r[ée]sum|compil|markdown|\.md\b|bilan|conclusion/i
+// Tâche qui produit un fichier (rapport .md, export PDF…) : Codex, le développeur, la fait
+// dans le dossier de la séance, avec le droit d'écrire.
+const FILE_TASK = /\.(md|txt|csv|json|pdf|html|docx|xlsx|py|js|ts)\b|fichier|workspace|dossier|export|enregistr|pandoc/i
+const PLAN_CALL = 'call_dhp_' // arbre créé par Claude ou Codex
+const WORK_CALL = 'call_dhw_' // étape de l'enchaînement
+const PAUSE_CALL = 'call_dhs_' // suspension demandée depuis la Chronologie
+const PLAN_PREFIX = 'Current Timeline plan (turn-start state, not a new request): '
+const CONTROL = /^(Chronologie|Timeline) · /
+const RESUME_ASK = /Reprenez le travail|Resume the selected|continu|reprends|reprise|enchaîne/i
+const TASKS_ORDER = /^\[Groupe · (Claude|Codex) · tâches\]/
+const autoSpent = new Map() // début du tour -> jetons dépensés par l'enchaînement
+
+const toolCall = (prefix, name, args) =>
+  ({ id: `${prefix}${randomUUID().slice(0, 8)}`, type: 'function', function: { name, arguments: JSON.stringify(args) } })
+
+/** État de l'arbre sélectionné du moteur (début du tour), s'il en a un. */
+function planOf(messages) {
+  for (const m of messages || []) {
+    const text = textOf(m.content)
+    const at = text.indexOf(PLAN_PREFIX)
+    if (at < 0) continue
+    try { return JSON.parse(text.slice(at + PLAN_PREFIX.length).split('\n')[0]) } catch {}
+  }
+  return undefined
+}
+
+const isNote = (text) => /^(Time sampled while preparing turn|\[model changed:|Current Timeline plan|Task progress checkpoint|<system-reminder>)/.test(text)
+
+/** Arbre courant : état du début du tour, puis appels Timeline émis depuis le début du tour. */
+function workState(messages) {
+  const list = messages || []
+  let start = -1
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].role === 'user' && !isNote(textOf(list[i].content).trim())) { start = i; break }
+  }
+  const plan = planOf(list)
+  const selected = plan?.trees?.find((t) => t.id === plan.selectedTree)
+  const tree = { title: selected?.title ?? '', description: '' }
+  const tasks = new Map((selected?.tasks ?? []).map((t) => [t.id, { ...t }]))
+  for (const g of selected?.groups ?? []) tasks.set(g.id, { ...g, group: true })
+  const steps = [] // appels de l'enchaînement depuis le début du tour
+  const results = [] // réponses rédigées pendant l'enchaînement
+  for (const m of list.slice(start + 1)) {
+    if (m.role !== 'assistant') continue
+    const calls = m.tool_calls || []
+    if (calls.some((c) => c.id?.startsWith(WORK_CALL)) && textOf(m.content).trim()) results.push(textOf(m.content).trim())
+    for (const c of calls) {
+      let args
+      try { args = JSON.parse(c.function?.arguments || '{}') } catch { continue }
+      if (c.function?.name === 'timeline_tree' && args.action === 'start') {
+        tasks.clear()
+        Object.assign(tree, { title: args.title ?? '', description: args.description ?? '' })
+      }
+      if (c.function?.name !== 'timeline_tasks') continue
+      for (const patch of args.tasks || []) {
+        if (!patch?.id) continue
+        tasks.set(patch.id, { status: 'pending', ...tasks.get(patch.id), ...patch })
+        if (c.id?.startsWith(WORK_CALL)) steps.push(patch)
+      }
+    }
+  }
+  const parents = new Set([...tasks.values()].map((t) => t.parent).filter(Boolean))
+  const leaves = [...tasks.values()].filter((t) => !t.group && !parents.has(t.id) && t.status !== 'retired')
+  return { start, tree, leaves, steps, results, human: start >= 0 ? textOf(list[start].content).trim() : '' }
+}
+
+/** Résultats des tâches déjà faites dans toute la séance (tous arbres), du plus ancien au
+ * plus récent : un arbre de synthèse a besoin des livrables d'un arbre précédent. */
+function pastResults(messages) {
+  const titles = new Map()
+  const out = []
+  for (const m of messages || []) {
+    for (const c of m.role === 'assistant' ? m.tool_calls || [] : []) {
+      if (c.function?.name !== 'timeline_tasks') continue
+      let args
+      try { args = JSON.parse(c.function.arguments || '{}') } catch { continue }
+      for (const p of args.tasks || []) {
+        if (p?.title) titles.set(p.id, p.title)
+        if (c.id?.startsWith(WORK_CALL) && p?.status === 'done' && p.details) out.push({ title: titles.get(p.id) ?? p.id, text: p.details })
+      }
+    }
+  }
+  return out
+}
+
+/** Dernière vraie demande de l'humain (hors consignes du plugin et de la Chronologie). */
+function humanRequest(messages) {
+  const turns = cleanTurns(messages)
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const t = turns[i]
+    if (t.role === 'user' && !/^\[(Groupe|Débat)/.test(t.text) && !CONTROL.test(t.text)) return t.text
+  }
+  return ''
+}
+
+function taskPrompt(ws, task, request, self, messages, files) {
+  const mark = { done: '✓', active: '▶', blocked: '⛔', paused: '⏸', pending: '○' }
+  const parts = []
+  if (request) parts.push(`### DEMANDE DE L'HUMAIN\n${clip(request, RECENT_MAX_CHARS)}`)
+  parts.push(`### ARBRE DE TÂCHES${ws.tree.title ? ` « ${ws.tree.title} »` : ''}\n${ws.tree.description ? `${ws.tree.description}\n` : ''}${
+    ws.leaves.map((t) => `${mark[t.status] ?? '○'} ${t.title}${t.note && t.status === 'done' ? ` — ${clip(t.note, 200)}` : ''}`).join('\n')}`)
+  const previous = pastResults(messages).slice(-AUTO_RESULTS)
+  if (previous.length) parts.push(`### RÉSULTATS DES TÂCHES DÉJÀ FAITES (extraits)\n${previous.map((r) => `#### ${r.title}\n${clip(r.text, RESULT_MAX_CHARS)}`).join('\n\n')}`)
+  parts.push(`### CONSIGNE\nTu es ${self}. Réalise maintenant la tâche « ${task.title} »${task.description ? ` (${task.description})` : ''}, et seulement celle-là.${files ? ' Crée ou modifie les fichiers demandés dans le dossier courant, puis indique leurs chemins.' : ''} Donne directement le résultat, concret et vérifiable, en signalant ce qui est incertain. Si tu ne peux pas avancer sans une décision ou une information de l'humain, réponds par une seule ligne : BESOIN HUMAIN : <ta question>.\n(Longueur : ${AUTO_WORDS} mots au plus.)`)
+  return parts.join('\n\n')
+}
+
+const firstSentence = (text) => clip(text.replace(/[#*_>`]/g, '').replace(/\s+/g, ' ').trim().split(/(?<=[.!?])\s/)[0] || 'Fait', 380).replace(/\n\[…tronqué\]$/, '…')
+
+/** Une étape de l'enchaînement : réponse prête pour le moteur (texte + appels d'outils). */
+async function workStep(body, who, { resume = false } = {}) {
+  const ws = workState(body.messages)
+  const finish = (text) => ({ text, input: 0, output: 0 })
+  const last = ws.steps.at(-1)
+  if (last?.status === 'blocked') return finish(`⏸ En attente de ta réponse : ${last.note}`)
+  if (gatewayState.autoStop) { gatewayState.autoStop = false; return finish('⏹ Enchaînement arrêté à ta demande. « Demander la reprise » pour continuer.') }
+  const eligible = ws.leaves.filter((t) => t.status === 'active' || t.status === 'pending' || (resume && (t.status === 'paused' || t.status === 'blocked')))
+  if (!eligible.length) {
+    const done = ws.leaves.filter((t) => t.status === 'done').length
+    return finish(ws.leaves.length
+      ? `✅ Arbre terminé : ${done}/${ws.leaves.length} tâches faites${ws.leaves.length > done ? ' (les autres sont bloquées ou en pause)' : ''}.`
+      : 'Aucune tâche à enchaîner dans l’arbre sélectionné.')
+  }
+  const key = `${ws.start}|${ws.human.slice(0, 200)}`
+  const spent = autoSpent.get(key) ?? 0
+  const finished = ws.steps.filter((p) => p.status === 'done').length
+  if (finished >= AUTO_MAX_TASKS || spent >= AUTO_TOKEN_BUDGET) {
+    return finish(`⏸ Limite de sécurité atteinte (${finished} tâches, ${Math.round(spent / 1000)}K jetons). « Demander la reprise » pour continuer.`)
+  }
+  // L'arbre suit le travail : la tâche passe « active » avant d'être traitée (sans jeton).
+  const task = eligible.find((t) => t.status === 'active') ?? eligible[0]
+  // Mode « Tous » : Claude et Codex se partagent l'arbre, une tâche sur deux (le modèle de
+  // la séance prend la première). Sinon, le modèle de la séance fait tout.
+  const other = who === 'codex' ? 'claude' : 'codex'
+  const files = FILE_TASK.test(`${task.title} ${task.description ?? ''}`)
+  const worker = files ? 'codex' : gatewayState.groupOn && ws.leaves.indexOf(task) % 2 === 1 ? other : who
+  const self = worker === 'codex' ? 'Codex' : 'Claude'
+  if (task.status !== 'active') {
+    return { ...finish(`▶ ${self} · ${task.title}`), toolCalls: [toolCall(WORK_CALL, 'timeline_tasks', { tasks: [{ id: task.id, status: 'active', note: `${self} commence cette tâche.` }] })] }
+  }
+  toolHint = ''
+  const prompt = taskPrompt(ws, task, humanRequest(body.messages), self, body.messages, files)
+  let result
+  if (files) {
+    gatewayState.mode = 'debate'
+    gatewayState.codexSandbox = 'workspace-write'
+    // Dossier Codex principal : le bac à sable Windows « elevated » y est installé (secrets,
+    // SID) et ne peut pas l'être sans élévation dans le dossier allégé.
+    try { result = await askCodex(prompt, gatewayState.cwd) } finally {
+      gatewayState.codexSandbox = 'read-only'
+      gatewayState.mode = 'chat'
+    }
+  } else {
+    gatewayState.mode = 'chat'
+    result = worker === 'codex' ? await askCodex(prompt, tmpdir()) : await askClaude(prompt, undefined)
+  }
+  addUsage(worker, result)
+  // Le badge du message est celui du modèle de la séance : le texte nomme l'agent qui a travaillé.
+  autoSpent.set(key, spent + result.input + result.output)
+  const need = /^\s*\**BESOIN HUMAIN\**\s*:\s*(.+)$/im.exec(result.text)
+  const patch = need
+    ? { id: task.id, status: 'blocked', note: clip(need[1].trim(), 380) }
+    : { id: task.id, status: 'done', note: firstSentence(result.text), details: clip(result.text, 3900) }
+  const text = result.text || `✓ ${task.title}`
+  return { ...result, text: worker === who ? text : `**${self}** · ${text}`, toolCalls: [toolCall(WORK_CALL, 'timeline_tasks', { tasks: [patch] })] }
+}
+
+/** Suspension demandée depuis la Chronologie : les tâches actives passent en pause. */
+function pauseStep(body) {
+  const active = workState(body.messages).leaves.filter((t) => t.status === 'active')
+  if (!active.length) return { text: 'Rien n’est en cours : aucune tâche à suspendre.', input: 0, output: 0 }
+  return { text: `⏸ ${active.length} tâche(s) suspendue(s).`, input: 0, output: 0,
+    toolCalls: [toolCall(PAUSE_CALL, 'timeline_tasks', { tasks: active.map((t) => ({ id: t.id, status: 'paused', note: 'Suspendue à la demande de l’humain.' })) })] }
+}
+
 function sendJson(res, status, body) {
   res.writeHead(status, { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' })
   res.end(JSON.stringify(body))
 }
 
-async function completions(req, res, body) {
-  const model = String(body.model || '')
-  const apiKey = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '')
-  const cwd = gatewayState.cwd
-  const who = model.startsWith('codex') ? 'codex' : 'claude'
-  let result
-  try {
-    if (who === 'codex') {
-      result = await askCodex(await compactPrompt(body.messages, apiKey), cwd)
-    } else {
-      const turns = cleanTurns(body.messages)
-      const key = `${gatewayState.sessionKey || 'default'}|${(CLAUDE_TOOLS[gatewayState.mode] ?? {}).model || 'default'}`
-      let session = RESUME ? claudeSessions.get(key) : undefined
-      // Fil compacté par le moteur, ou session trop longue : on repart d'un résumé.
-      if (session && (turns.length <= session.sent || session.calls >= MAX_RESUMED_CALLS)) session = undefined
-      // Salutation : la consigne cite déjà le message humain ; sans historique, Claude ne
-      // ressort pas un vieux sujet du fil (« reprendre la discussion sur… ») pour un « hello ».
-      const prompt = gatewayState.mode === 'greet'
-        ? `${turns[turns.length - 1]?.text ?? ''}${budget()}`
-        : session ? deltaPrompt(turns.slice(session.sent)) : await compactPrompt(body.messages, apiKey)
-      if (process.env.DANDY_DEBATE_DEBUG) writeFileSync(join(tmpdir(), 'dandy-gateway-last-prompt.txt'), prompt)
-      result = await askClaude(prompt, cwd, session?.id)
-      // +1 : la réponse de Claude reviendra dans le fil, il l'a déjà dans sa session.
-      if (RESUME) claudeSessions.set(key, { id: result.sessionId, sent: turns.length + 1, calls: (session?.calls ?? 0) + 1 })
-    }
-    const total = gatewayState.usage[who]
-    total.calls += 1
-    total.input += result.input
-    total.output += result.output
-    total.cost = (total.cost ?? 0) + (result.cost ?? 0)
-    total.cacheRead = (total.cacheRead ?? 0) + (result.cacheRead ?? 0)
-  } catch (e) {
-    result = { text: `⚠️ ${e.message}`, input: 0, output: 0 }
-  }
-  const text = result.text
+/** Consigne de salutation postée par le plugin : le moteur peut ajouter après elle un
+ * message de contexte (dossier, heure…), qui n'est pas la consigne. */
+function greetInstruction(turns) {
+  const own = [...turns].reverse().find((m) => m.role === 'user' && /^\[(Groupe|Débat)/.test(m.text))
+  return (own ?? turns[turns.length - 1])?.text ?? ''
+}
+
+/** Tour de Claude : prompt compact (ou suite de session reprise), puis appel du CLI. */
+async function claudeTurn(messages, apiKey, cwd) {
+  const turns = cleanTurns(messages)
+  const key = `${gatewayState.sessionKey || 'default'}|${process.env.DANDY_CLAUDE_MODEL || 'opus'}`
+  let session = RESUME ? claudeSessions.get(key) : undefined
+  // Fil compacté par le moteur, ou session trop longue : on repart d'un résumé.
+  if (session && (turns.length <= session.sent || session.calls >= MAX_RESUMED_CALLS)) session = undefined
+  // Salutation : la consigne cite déjà le message humain ; sans historique, Claude ne
+  // ressort pas un vieux sujet du fil (« reprendre la discussion sur… ») pour un « hello ».
+  const prompt = gatewayState.mode === 'greet'
+    ? `${greetInstruction(turns)}${budget()}`
+    : gatewayState.mode === 'chat' ? chatPrompt(messages, 'Claude')
+    : session ? deltaPrompt(turns.slice(session.sent)) : await compactPrompt(messages, apiKey)
+  if (process.env.DANDY_DEBATE_DEBUG) writeFileSync(join(tmpdir(), 'dandy-gateway-last-prompt.txt'), prompt)
+  const result = await askClaude(prompt, cwd, session?.id)
+  // +1 : la réponse de Claude reviendra dans le fil, il l'a déjà dans sa session.
+  if (RESUME) claudeSessions.set(key, { id: result.sessionId, sent: turns.length + 1, calls: (session?.calls ?? 0) + 1 })
+  return result
+}
+
+function addUsage(who, result) {
+  const total = gatewayState.usage[who]
+  total.calls += 1
+  total.input += result.input
+  total.output += result.output
+  total.cost = (total.cost ?? 0) + (result.cost ?? 0)
+  total.cacheRead = (total.cacheRead ?? 0) + (result.cacheRead ?? 0)
+}
+
+/** Réponse au format OpenAI : objet complet, ou flux SSE en un seul morceau. */
+function sendCompletion(res, body, model, result) {
   const id = `chatcmpl-${randomUUID()}`
   const created = Math.floor(Date.now() / 1000)
   const usage = { prompt_tokens: result.input, completion_tokens: result.output, total_tokens: result.input + result.output }
   if (!body.stream) {
     return sendJson(res, 200, {
       id, object: 'chat.completion', created, model,
-      choices: [{ index: 0, message: { role: 'assistant', content: text }, finish_reason: 'stop' }], usage,
+      choices: [{ index: 0, message: { role: 'assistant', content: result.text, ...(result.toolCalls?.length ? { tool_calls: result.toolCalls } : {}) },
+        finish_reason: result.toolCalls?.length ? 'tool_calls' : 'stop' }], usage,
     })
   }
   res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' })
@@ -267,10 +660,88 @@ async function completions(req, res, body) {
     id, object: 'chat.completion.chunk', created, model,
     choices: [{ index: 0, delta, finish_reason: finish }], ...extra,
   })}\n\n`)
-  chunk({ role: 'assistant', content: text }, null)
-  chunk({}, 'stop', { usage })
+  const calls = result.toolCalls ?? []
+  chunk({ role: 'assistant', content: result.text, ...(calls.length ? { tool_calls: calls.map((c, index) => ({ index, ...c })) } : {}) }, null)
+  chunk({}, calls.length ? 'tool_calls' : 'stop', { usage })
   res.write('data: [DONE]\n\n')
   res.end()
+}
+
+async function completions(req, res, body) {
+  const model = String(body.model || '')
+  if (model === 'strategie') {
+    const text = gatewayState.strategyText
+    gatewayState.strategyText = undefined
+    return sendCompletion(res, body, model, { text: text || 'Aucun résultat de stratégie disponible.', input: 0, output: 0 })
+  }
+  const apiKey = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '')
+  const cwd = gatewayState.cwd
+  const who = model.startsWith('codex') ? 'codex' : 'claude'
+  // Claude ou Codex choisi comme modèle de la séance, qui répond directement à l'humain
+  // (sans consigne du plugin) : c'est une discussion, il mène la séance.
+  const lastTurn = cleanTurns(body.messages).at(-1)
+  if (lastTurn?.role === 'user' && !/^\[(Groupe|Débat)/.test(lastTurn.text)) {
+    gatewayState.mode = 'chat'
+    gatewayState.lead = who === 'codex' ? 'Codex' : 'Claude'
+  }
+  // Tâches encore ouvertes dans l'arbre (lu par /groupe continuer).
+  gatewayState.openTasks = workState(body.messages).leaves.filter((t) => ['pending', 'active', 'paused'].includes(t.status)).length
+  const ac = new AbortController()
+  res.on('close', () => { if (!res.writableEnded) ac.abort() })
+  gatewayState.signal = ac.signal
+  const answer = (result) => sendCompletion(res, body, model, result)
+  const guard = async (step) => {
+    try { return answer(await step()) } catch (e) { return answer({ text: `⚠️ ${e.message}`, input: 0, output: 0 }) }
+  }
+  // Retour des outils Timeline : la passerelle enchaîne les tâches (arbre qu'elle vient de
+  // créer, ou étape précédente), sinon clôt le tour par une phrase courte (jamais vide :
+  // le moteur rejette une réponse vide, erreur EMPTY_RESPONSE).
+  const tail = body.messages?.at(-1)
+  if (tail?.role === 'tool') {
+    const calls = [...(body.messages || [])].reverse().find((m) => m.role === 'assistant')?.tool_calls || []
+    const ids = new Set(calls.map((c) => c.id))
+    const failed = (body.messages || []).filter((m) => m.role === 'tool' && ids.has(m.tool_call_id))
+      .map((m) => textOf(m.content)).find((t) => /error|invalid/i.test(t))
+    if (failed) return answer({ text: `⚠️ Chronologie : ${clip(failed, 300)}`, input: 0, output: 0 })
+    const ours = calls.some((c) => c.id?.startsWith(WORK_CALL) || c.id?.startsWith(PLAN_CALL))
+    if (AUTO && ours) {
+      const resume = RESUME_ASK.test(workState(body.messages).human)
+      return guard(() => workStep(body, who, { resume }))
+    }
+    return answer({ text: calls.some((c) => c.id?.startsWith(PAUSE_CALL)) ? 'Travail suspendu.' : 'Chronologie mise à jour.', input: 0, output: 0 })
+  }
+  // Commandes de la Chronologie (« Demander la reprise », « Suspendre ») et bouton
+  // « Continuer » quand un arbre attend : traitées sans appel au modèle pour l'aiguillage.
+  if (lastTurn?.role === 'user' && (CONTROL.test(lastTurn.text) || TASKS_ORDER.test(lastTurn.text))) {
+    if (/suspendez|pause the|Suspend/i.test(lastTurn.text)) return answer(pauseStep(body))
+    gatewayState.autoStop = false
+    return guard(() => workStep(body, who, { resume: true }))
+  }
+  const offered = new Set((body.tools || []).map((t) => t?.function?.name))
+  toolHint = gatewayState.mode === 'chat' && TIMELINE_TOOLS.every((n) => offered.has(n)) ? TOOL_HINT : ''
+  const current = toolHint ? planOf(body.messages)?.trees?.find((t) => t.id === planOf(body.messages).selectedTree) : undefined
+  if (current) toolHint += `\nArbre existant : « ${current.title} »${current.unfinished ? ` (${current.unfinished} tâches ouvertes)` : ' (terminé)'}.`
+  // Diagnostic léger (aucun contenu) : outils proposés par le moteur et mode retenu.
+  try { writeFileSync(join(tmpdir(), 'dandy-gateway-tools.txt'), `${new Date().toISOString()} who=${who} mode=${gatewayState.mode} hint=${Boolean(toolHint)} results=${pastResults(body.messages).length} last=${lastTurn?.role}:${JSON.stringify((lastTurn?.text ?? '').slice(0, 60))}\ntools=${[...offered].join(',')}\n`) } catch {}
+  let result
+  try {
+    result = who === 'codex'
+      ? (gatewayState.mode === 'greet'
+        // Salutation : consigne seule, hors dossier de projet (pas d'AGENTS.md à lire).
+        ? await askCodex(`${greetInstruction(cleanTurns(body.messages))}${budget()}`, tmpdir())
+        // Discussion : hors dossier de projet, comme Claude ; débat et revue lisent le code.
+        : await askCodex(await promptFor(body.messages, apiKey, 'Codex'), NO_PROJECT_MODES.has(gatewayState.mode) ? tmpdir() : cwd))
+      : await claudeTurn(body.messages, apiKey, cwd)
+    addUsage(who, result)
+    if (toolHint) {
+      const { calls, rest } = extractToolCalls(result.text)
+      if (calls.length) result = { ...result, text: rest || 'Plan enregistré dans la Chronologie.', toolCalls: calls }
+    }
+  } catch (e) {
+    result = { text: `⚠️ ${e.message}`, input: 0, output: 0 }
+  }
+  if (!result.text?.trim() && !result.toolCalls?.length) result = { ...result, text: '(réponse vide)' }
+  return answer(result)
 }
 
 /** Démarre la passerelle ; renvoie une fonction d'arrêt. */
@@ -280,7 +751,7 @@ export function startGateway(port, logger) {
     req.on('data', (d) => { chunks.push(d) })
     req.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8')
-      if (req.method === 'GET' && req.url.startsWith('/usage')) return sendJson(res, 200, { ...gatewayState.usage, groupOn: gatewayState.groupOn })
+      if (req.method === 'GET' && req.url.startsWith('/usage')) return sendJson(res, 200, { ...gatewayState.usage, groupOn: gatewayState.groupOn, debating: gatewayState.debating > 0, strategy: gatewayState.strategy || 'solo' })
       if (req.method === 'GET' && req.url.startsWith('/v1/models')) {
         return sendJson(res, 200, { object: 'list', data: MODELS.map((m) => ({ ...m, object: 'model' })) })
       }

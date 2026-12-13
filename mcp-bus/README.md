@@ -24,7 +24,7 @@ en JSON directement depuis SQLite.
 ## Test Claude → Codex
 
 ```powershell
-.\scripts\test-roundtrip.ps1 -CodexModel gpt-6.1-terra
+.\scripts\test-roundtrip.ps1 -CodexModel gpt-6-luna
 ```
 
 `claude -p` publie un code aléatoire, `codex exec` le relit et répond, puis le fil est
