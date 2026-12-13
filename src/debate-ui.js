@@ -17,6 +17,7 @@
       color: #e8875b; border-color: #e8875b;
       background: color-mix(in srgb, #e8875b 14%, transparent);
     }
+    .dh-debate-bar .dh-strategy { font: 12px system-ui, sans-serif; color: inherit; background: transparent; padding: 3px 7px; border-radius: 999px; }
     .dh-debate-bar .dh-hint { font: 12px system-ui, sans-serif; opacity: .55; }
     .dh-debate-bar .dh-usage { margin-left: auto; font: 11px system-ui, sans-serif; opacity: .6; }
     .dh-usage b { font-weight: 600; }
@@ -99,6 +100,24 @@
         groupOn = on;
         submit(`/groupe ${on ? 'on' : 'off'}`);
       }, { title: 'Discussion de groupe dans toutes les séances : le lead répond, Claude objecte, le lead conclut par une décision' });
+      const strategy = document.createElement('select');
+      strategy.className = 'dh-strategy';
+      strategy.setAttribute('aria-label', 'Stratégie de réponse');
+      strategy.title = 'Choisir la stratégie appliquée aux prochains tours';
+      for (const [value, label, title] of [
+        ['solo', 'Solo · 1 appel', 'Réponse directe du modèle de séance'],
+        ['loop', 'Loop · 2 appels', 'Réponse puis relecture et correction'],
+        ['swarm', 'Swarm · 4 appels', 'Trois réponses puis synthèse'],
+        ['vote', 'Vote · 3 appels', 'Trois réponses, majorité déterministe'],
+        ['verifier', 'Vérifier · 2 ou 3 appels', 'Contrôle puis correction si nécessaire'],
+      ]) {
+        const option = document.createElement('option');
+        option.value = value;
+        option.textContent = label;
+        option.title = title;
+        strategy.appendChild(option);
+      }
+      strategy.addEventListener('change', () => submit(`/strategie ${strategy.value}`));
       debate.className = 'dh-debate';
       all.className = 'dh-all';
       const stop = button('Stop', () => submit('/debat stop'), { title: 'Arrête le débat après l’intervention en cours' });
@@ -108,7 +127,7 @@
       const usage = document.createElement('span');
       usage.className = 'dh-usage';
       usage.title = 'Jetons consommés depuis le lancement de l’app (entrée + sortie)';
-      bar.append(debate, all, stop, hint, usage);
+      bar.append(debate, all, strategy, stop, hint, usage);
       host.insertBefore(bar, card);
     }
     bar.querySelector('.dh-all')?.setAttribute('aria-pressed', String(groupOn));
@@ -207,6 +226,8 @@
     try {
       const u = await (await fetch('http://127.0.0.1:18701/usage', { cache: 'no-store' })).json();
       groupOn = u.groupOn === true;
+      const strategyMenu = document.querySelector('.dh-debate-bar .dh-strategy');
+      if (u.strategy && strategyMenu) strategyMenu.value = u.strategy;
       document.querySelector('.dh-debate-bar .dh-all')?.setAttribute('aria-pressed', String(groupOn));
       // « Débattre » en couleur tant qu'un débat (ou son implémentation) est en cours.
       document.querySelector('.dh-debate-bar .dh-debate')?.setAttribute('aria-pressed', String(u.debating === true));

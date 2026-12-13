@@ -73,6 +73,15 @@ Le compteur « Claude · Codex » à droite des boutons totalise les jetons depu
      models:
        - id: codex
          name: Codex (développeur)
+   dandy-strategy:
+     displayName: Dandy Harness · Stratégie
+     api: openai-completions
+     baseURL: http://127.0.0.1:18701/v1
+     apiKeyEnv: LM_API_TOKEN
+     streamIdleTimeoutMs: 3600000
+     models:
+       - id: strategie
+         name: Stratégie
    ```
 
    Puis en fin de fichier :
@@ -90,7 +99,7 @@ Le compteur « Claude · Codex » à droite des boutons totalise les jetons depu
    New-Item -ItemType Junction -Path data\profiles\web\node_modules\@deepseek-ai\dsh-timeout -Target $env:DANDY_HARNESS_SOURCE\packages\util\timeout
    ```
 
-4. Relancer Dandy Harness. `GET http://127.0.0.1:18701/v1/models` doit lister `claude` et `codex`.
+4. Relancer Dandy Harness. `GET http://127.0.0.1:18701/v1/models` doit lister `claude`, `codex` et `strategie`.
 
 ## Mode Discussion (profil, recommandé par défaut)
 

@@ -19,6 +19,7 @@ import { join } from 'node:path'
 const MODELS = [
   { id: 'claude', owned_by: 'claude-code-cli' },
   { id: 'codex', owned_by: 'codex-cli' },
+  { id: 'strategie', owned_by: 'dandy-debate' },
 ]
 
 const LMSTUDIO = (process.env.DANDY_LMSTUDIO_URL || 'http://127.0.0.1:1234').replace(/\/$/, '')
@@ -46,12 +47,35 @@ export const gatewayState = {
   openTasks: 0,
   /** Interrupteur « Tous » (mode groupe), lu par l'app. */
   groupOn: true,
+  strategyText: undefined,
   usage: {
     claude: { calls: 0, input: 0, output: 0 },
     codex: { calls: 0, input: 0, output: 0 },
     /** LLM local de la séance (LM Studio…), compté par le plugin ; model = dernier modèle vu. */
     local: { calls: 0, input: 0, output: 0, model: '' },
   },
+}
+
+/** Génération auxiliaire de stratégie, sans outils ni ajout au fil de la séance. */
+export async function generateStrategy(model, prompt, signal) {
+  if (signal?.aborted) throw Object.assign(new Error('Annulé'), { code: 'ABORTED' })
+  const lmModel = model.startsWith('lmstudio:') ? model.slice('lmstudio:'.length) : model
+  let output
+  if (model === 'claude') output = await askClaude(prompt, undefined, undefined, signal, 'chat')
+  else if (model === 'codex') output = await askCodex(prompt, undefined, signal, 'chat', 'read-only')
+  else {
+    const response = await fetch(`${LMSTUDIO}/v1/chat/completions`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: lmModel, messages: [{ role: 'user', content: prompt }] }), signal,
+    })
+    if (!response.ok) throw new Error(`LM Studio indisponible (${response.status})`)
+    const data = await response.json()
+    output = { text: String(data?.choices?.[0]?.message?.content ?? '').trim(), input: data.usage?.prompt_tokens ?? 0, output: data.usage?.completion_tokens ?? 0 }
+  }
+  const who = model === 'claude' ? 'claude' : model === 'codex' ? 'codex' : 'local'
+  addUsage(who, output)
+  if (who === 'local') gatewayState.usage.local.model = lmModel
+  return { text: output.text, usage: { inputTokens: output.input, outputTokens: output.output } }
 }
 
 function textOf(content) {
@@ -279,18 +303,18 @@ function parseClaudeResult(r, sessionId) {
 
 const NO_PROJECT_MODES = new Set(['greet', 'chat'])
 
-async function askClaude(prompt, cwd, resumeId) {
+async function askClaude(prompt, cwd, resumeId, signal, mode = gatewayState.mode) {
   const dir = mkdtempSync(join(tmpdir(), 'dandy-claude-'))
   try {
     const system = join(dir, 'system.txt')
     writeFileSync(system, CLAUDE_SYSTEM)
     const sessionId = resumeId ?? randomUUID()
-    const cap = OUTPUT_CAP[gatewayState.mode] ?? OUTPUT_CAP.chat
+    const cap = OUTPUT_CAP[mode] ?? OUTPUT_CAP.chat
     const r = await run('claude', claudeArgs(system, sessionId, Boolean(resumeId)), {
       // Discussion (salutation, échange libre) : aucun dossier de projet, Claude répond au
       // message sans se croire dans un dépôt. Débat et revue lisent le code du dossier.
-      input: prompt, cwd: NO_PROJECT_MODES.has(gatewayState.mode) ? dir : cwd, timeoutMs: 15 * 60_000,
-      env: { ...process.env, CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(cap) },
+      input: prompt, cwd: NO_PROJECT_MODES.has(mode) ? dir : cwd, timeoutMs: 15 * 60_000,
+      env: { ...process.env, CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(cap) }, signal,
     })
     return parseClaudeResult(r, sessionId)
   } finally {
@@ -333,37 +357,37 @@ function syncCodexAuthBack() {
   } catch {}
 }
 
-async function askCodex(prompt, cwd) {
+async function askCodex(prompt, cwd, signal, mode = gatewayState.mode, sandbox = gatewayState.codexSandbox) {
   const dir = mkdtempSync(join(tmpdir(), 'dandy-codex-'))
   const last = join(dir, 'last.txt')
   let env
   try {
     // Config utilisateur ignorée (MCP, plugins : moins de jetons) et session non conservée.
     const args = ['exec', '--json', '--ignore-user-config', '--ephemeral', '--skip-git-repo-check', '-m', gatewayState.codexModel,
-      '--sandbox', gatewayState.codexSandbox, '--output-last-message', last,
+      '--sandbox', sandbox, '--output-last-message', last,
       // Sans config utilisateur, l'effort réglé dans config.toml ne s'applique plus.
       '-c', `model_reasoning_effort="${process.env.DANDY_CODEX_EFFORT || 'low'}"`]
     // Discussion : codex exec injecte d'office ≈15K jetons de contexte (consigne système,
     // liste des skills, outils, MCP/apps, multi-agent, environnement). On ne garde qu'une
     // consigne courte, sans outils ni contexte injecté. Débat et revue gardent tout.
-    if (NO_PROJECT_MODES.has(gatewayState.mode)) {
+    if (NO_PROJECT_MODES.has(mode)) {
       const instructions = join(dir, 'instructions.txt')
       writeFileSync(instructions, CODEX_CHAT_SYSTEM)
       args.push('-c', `model_instructions_file="${instructions.replaceAll('\\', '/')}"`, ...CODEX_CHAT_LEAN)
       env = { ...process.env, CODEX_HOME: leanCodexHome() }
-    } else if (gatewayState.mode === 'debate' && gatewayState.codexSandbox === 'read-only') {
+    } else if (mode === 'debate' && sandbox === 'read-only') {
       // Débat (avis, spec) : outils de lecture gardés, mais sans ~/.codex/AGENTS.md ni skills
       // utilisateur (choix de l'humain). L'implémentation (/debat valider) les garde.
       env = { ...process.env, CODEX_HOME: leanCodexHome() }
     }
     // Sans config utilisateur, le bac à sable Windows de ~/.codex/config.toml ne s'applique
     // plus et toute écriture est refusée (« blocked by policy »).
-    if (process.platform === 'win32' && gatewayState.codexSandbox !== 'read-only') args.push('-c', `windows.sandbox="${process.env.DANDY_CODEX_WIN_SANDBOX || 'elevated'}"`)
+    if (process.platform === 'win32' && sandbox !== 'read-only') args.push('-c', `windows.sandbox="${process.env.DANDY_CODEX_WIN_SANDBOX || 'elevated'}"`)
     if (cwd) args.push('-C', cwd)
     args.push('-')
     let r
     try {
-      r = await run('codex', args, { input: prompt, cwd, timeoutMs: 30 * 60_000, env })
+      r = await run('codex', args, { input: prompt, cwd, timeoutMs: 30 * 60_000, env, signal })
     } finally {
       if (env) syncCodexAuthBack()
     }
@@ -645,6 +669,11 @@ function sendCompletion(res, body, model, result) {
 
 async function completions(req, res, body) {
   const model = String(body.model || '')
+  if (model === 'strategie') {
+    const text = gatewayState.strategyText
+    gatewayState.strategyText = undefined
+    return sendCompletion(res, body, model, { text: text || 'Aucun résultat de stratégie disponible.', input: 0, output: 0 })
+  }
   const apiKey = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '')
   const cwd = gatewayState.cwd
   const who = model.startsWith('codex') ? 'codex' : 'claude'
@@ -722,7 +751,7 @@ export function startGateway(port, logger) {
     req.on('data', (d) => { chunks.push(d) })
     req.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8')
-      if (req.method === 'GET' && req.url.startsWith('/usage')) return sendJson(res, 200, { ...gatewayState.usage, groupOn: gatewayState.groupOn, debating: gatewayState.debating > 0 })
+      if (req.method === 'GET' && req.url.startsWith('/usage')) return sendJson(res, 200, { ...gatewayState.usage, groupOn: gatewayState.groupOn, debating: gatewayState.debating > 0, strategy: gatewayState.strategy || 'solo' })
       if (req.method === 'GET' && req.url.startsWith('/v1/models')) {
         return sendJson(res, 200, { object: 'list', data: MODELS.map((m) => ({ ...m, object: 'model' })) })
       }

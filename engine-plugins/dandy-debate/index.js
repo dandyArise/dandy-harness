@@ -11,7 +11,8 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { gatewayState, startGateway } from './gateway.js'
+import { gatewayState, generateStrategy, startGateway } from './gateway.js'
+import { orchestrate, strategyNames } from './strategies.js'
 import { isSmallTalk } from './smalltalk.js'
 
 export const name = 'dandy-debate'
@@ -135,6 +136,20 @@ function launch(agent, state, work, restoreTo) {
 // pendant que /groupe est actif fait répondre Claude à son tour, après le lead.
 // L'interrupteur « Tous » vaut pour toutes les séances et survit au redémarrage de l'app.
 const GROUP_FILE = join(homedir(), '.dandy-harness', 'group-mode.json')
+const STRATEGY_FILE = join(homedir(), '.dandy-harness', 'strategy.json')
+const STRATEGIES = new Set(Object.keys(strategyNames))
+let preferredStrategy = 'solo'
+try {
+  const saved = JSON.parse(readFileSync(STRATEGY_FILE, 'utf8')).strategy
+  if (STRATEGIES.has(saved)) preferredStrategy = saved
+} catch {}
+gatewayState.strategy = preferredStrategy
+function saveStrategy() {
+  try {
+    mkdirSync(dirname(STRATEGY_FILE), { recursive: true })
+    writeFileSync(STRATEGY_FILE, JSON.stringify({ strategy: preferredStrategy }))
+  } catch {}
+}
 // Actif par défaut ; le fichier ne garde que le choix de l'utilisateur.
 try { gatewayState.groupOn = JSON.parse(readFileSync(GROUP_FILE, 'utf8')).on !== false } catch {}
 function saveGroup() {
@@ -257,6 +272,45 @@ function groupFollowUp(agent, args) {
   return undefined
 }
 
+function publishStrategy(agent, state, strategy, userRequest, draft, lead) {
+  const controller = new AbortController()
+  state.strategyController = controller
+  const leadModel = { provider: lead.provider, model: lead.model }
+  const isLocal = ![ARCHITECT.provider, DEVELOPER.provider].includes(lead.provider)
+  const participants = [leadModel]
+  if (strategy === 'loop' || strategy === 'verifier') participants.push({ provider: ARCHITECT.provider, model: 'claude' })
+  if (strategy === 'swarm' || strategy === 'vote') {
+    participants.push({ provider: ARCHITECT.provider, model: 'claude' })
+    participants.push({ provider: 'lmstudio-http', model: `lmstudio:${lead.model}` })
+  }
+  const warnings = strategy === 'swarm' || strategy === 'vote'
+    ? [`le troisième participant réutilise le modèle de séance${isLocal ? ' via LM Studio' : ''} ; avis non indépendant`]
+    : []
+  launch(agent, state, async () => {
+    try {
+      const result = await orchestrate({
+        strategy, userRequest, draft, participants, signal: controller.signal,
+        generate: async ({ model, prompt, signal }) => generateStrategy(model, prompt, signal),
+      })
+      if (controller.signal.aborted || result.status === 'cancelled' || !result.finalText) return
+      result.warnings.unshift(...warnings)
+      const verificationOk = (() => { try { return JSON.parse(result.steps[0]?.text)?.status === 'OK' } catch { return false } })()
+      if (result.finalText === draft && !result.warnings.length && !(strategy === 'verifier' && verificationOk)) return
+      const planned = strategy === 'solo' ? 1 : strategy === 'loop' ? 2 : strategy === 'verifier' ? (verificationOk ? 2 : 3) : strategy === 'swarm' ? 4 : 3
+      const done = 1 + result.steps.length
+      const status = strategy === 'verifier' && verificationOk
+        ? 'Vérifier · validé par le vérificateur (sans garantie d’exactitude)' : `${strategyNames[strategy]} · ${done}/${planned} appels${result.warnings.length ? ` · ${result.warnings.join('; ')}` : ''}`
+      const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char])
+      const steps = result.steps.map((step) => `<li><strong>${escapeHtml(step.role)}</strong> — ${escapeHtml(step.model)} — ${escapeHtml(step.status)}${step.text ? `<br>${escapeHtml(step.text)}` : ''}${step.errorCode ? ` (${escapeHtml(step.errorCode)})` : ''}</li>`).join('')
+      gatewayState.strategyText = `${status}\n\n${result.finalText}\n\n<details><summary>Étapes</summary><ol>${steps}</ol></details>`
+      await speak(agent, { provider: 'dandy-strategy', model: 'strategie' }, `[Stratégie - ${strategyNames[strategy]}]`, 'chat')
+    } finally {
+      gatewayState.strategyText = undefined
+      if (state.strategyController === controller) state.strategyController = undefined
+    }
+  })
+}
+
 function maybeGroupReply(agent) {
   if (!agent?.id || agent.status !== 'idle' || states.get(agent.id)?.running) return
   const turn = lastHumanTurn(agent)
@@ -274,6 +328,15 @@ function maybeGroupReply(agent) {
   const othersAlready = answers.some((m) => m?.source?.provider && m.source.provider !== lead.provider)
   if (!answers.length && fallback(agent, turn, text, lead)) return
   if (!answers.length || othersAlready) return
+  if (preferredStrategy !== 'solo') {
+    handled.set(agent.id, turn.message.id)
+    const state = states.get(agent.id) ?? { running: false, stop: false }
+    states.set(agent.id, state)
+    const leadAnswer = answers.at(-1)
+    const draft = (leadAnswer?.content ?? []).filter((block) => block?.type === 'text').map((block) => block.text).join('\n').trim()
+    publishStrategy(agent, state, preferredStrategy, text, draft, lead)
+    return
+  }
   if (!gatewayState.groupOn && !TO_ALL.test(text)) return
   handled.set(agent.id, turn.message.id)
   const state = states.get(agent.id) ?? { running: false, stop: false }
@@ -337,6 +400,24 @@ function toggleGroup(agent, arg) {
     : 'Mode groupe désactivé : Codex et Claude ne répondent que si tu t’adresses à tous (« à tous », « @claude », « @codex »).' }
 }
 
+function strategyCommand(agent, arg) {
+  const value = arg.trim().toLowerCase()
+  const state = states.get(agent.id) ?? { running: false, stop: false }
+  states.set(agent.id, state)
+  if (value === 'stop') {
+    if (!state.strategyController) return { kind: 'success', text: 'Aucune stratégie en cours.' }
+    state.strategyController.abort()
+    state.strategyController = undefined
+    return { kind: 'success', text: 'Arrêt de la stratégie demandé.' }
+  }
+  if (!value) return { kind: 'success', text: `Stratégie active : ${strategyNames[preferredStrategy]}.` }
+  if (!STRATEGIES.has(value)) return { kind: 'error', text: 'Choisis solo, loop, swarm, vote ou verifier.' }
+  preferredStrategy = value
+  gatewayState.strategy = value
+  saveStrategy()
+  return { kind: 'success', text: `Stratégie préférée : ${strategyNames[value]}.` }
+}
+
 function handle(invocation) {
   const agent = invocation.agent
   const input = invocation.rawInput.trim()
@@ -346,6 +427,8 @@ function handle(invocation) {
   const command = (verb || '').toLowerCase()
 
   if (command === 'stop') {
+    state?.strategyController?.abort()
+    if (state?.strategyController) state.strategyController = undefined
     // Arrête aussi l'enchaînement des tâches de la Chronologie après la tâche en cours.
     if (agent.status === 'running') gatewayState.autoStop = true
     if (!state?.running) return { kind: 'success', text: gatewayState.autoStop ? 'L’enchaînement des tâches s’arrêtera après la tâche en cours.' : 'Aucun débat en cours.' }
@@ -388,6 +471,13 @@ export function apply(ctx) {
     description: 'Débat PO ↔ architecte, puis implémentation par Codex après validation',
     input: { hint: '<besoin> | relancer [consigne] | valider | stop' },
     handler: (invocation) => handle(invocation),
+  })
+  ctx.commands.register({
+    definitionId: 'dandy-strategy',
+    name: 'strategie',
+    description: 'Choisir ou consulter la stratégie de réponse',
+    input: { hint: '[solo | loop | swarm | vote | verifier | stop]' },
+    handler: (invocation) => strategyCommand(invocation.agent, invocation.rawInput),
   })
   ctx.commands.register({
     definitionId: 'dandy-group',
