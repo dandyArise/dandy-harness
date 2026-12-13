@@ -1,28 +1,33 @@
 # Mode Débat (plugin moteur `dandy-debate`)
 
-Le PO (le modèle choisi dans la séance, par exemple Qwen via LM Studio) et l'architecte
-(Claude Code) parlent chacun leur tour, en messages séparés portant le badge de leur auteur.
+Le modèle choisi dans la séance (par exemple Qwen via LM Studio) et Claude Code débattent
+à tour de rôle, en messages séparés portant le badge de leur auteur. Aucun rôle n'est attribué
+automatiquement : si tu veux des rôles, précise-les dans ta demande ; sinon, les modèles restent neutres.
 
 Dans l'app, tout se fait sans taper de commande (script `src/debate-ui.js`) :
 
 - **Débattre**, au-dessus du champ de saisie, lance un débat sur le texte saisi.
-- **Tous** (actif par défaut) : le modèle de la séance répond, Codex donne son avis de développeur en deux ou trois phrases, Claude objecte, le modèle de la séance révise, Claude clôt par une décision. Aucun rôle n'est imposé : tu les attribues dans ton message si tu veux. Les réponses restent courtes (quelques phrases). Le dernier agent à parler clôt la discussion ; sous la clôture, des boutons permettent de continuer, ou de faire conclure par Claude ou Codex (prompt de dev ou avis final). En commande : `/groupe continuer`, `/groupe clore claude|codex dev|avis`.
-  Sans modèle local : choisis **Claude Code** ou **Codex** dans le sélecteur de modèle. Ce modèle répond, l'autre agent réagit (accords, objection), puis le premier clôt par une décision. Pour une salutation, l'autre agent répond en une phrase. Pour `/debat`, le modèle choisi est le PO ; si c'est Claude, Codex devient l'architecte. Les résumés faits par LM Studio sont alors simplement omis.
+- **Tous** (actif par défaut) : le modèle de la séance répond, Codex donne son avis, Claude réagit, le modèle de la séance répond aux remarques, Claude clôt par une décision. Aucun rôle n'est imposé : tu les attribues dans ton message si tu veux. Les réponses restent courtes (quelques phrases). Le dernier agent à parler clôt la discussion ; sous la clôture, des boutons permettent de continuer, ou de faire conclure par Claude ou Codex (prompt de développement ou avis final). En commande : `/groupe continuer`, `/groupe clore claude|codex dev|avis`.
+  Sans modèle local : choisis **Claude Code** ou **Codex** dans le sélecteur de modèle. Ce modèle répond, l'autre agent réagit, puis le premier clôt par une décision. Pour une salutation, l'autre agent répond en une phrase. Les résumés faits par LM Studio sont alors simplement omis.
   Si le modèle local échoue (déchargé dans LM Studio, fenêtre de contexte trop petite…), Claude prend le relais pour ce message, la discussion continue avec Codex, et la séance reste sur Claude.
   Sans l'interrupteur, Codex et Claude répondent quand tu t'adresses à tous (« à tous », « @claude », « @codex »).
 
-Quand une stratégie autre que **Solo** est choisie, elle remplace le mode **Tous** pour le tour : les agents ne publient pas de réponses de groupe séparées. La barre grise alors **Tous** et l’indique dans son infobulle. Les tours de débat et de Chronologie restent prioritaires.
+Une stratégie autre que **Solo** dirige le tour ; le bouton **Tous** reste cliquable et garde son réglage pour les tours Solo. Une demande explicite (« à tous », `@claude`, `@codex`) force une réponse de groupe, même si une stratégie est choisie. Les tours de débat et de Chronologie restent prioritaires.
+
+Les stratégies **Swarm** et **Vote** utilisent les mêmes modèles distincts, sans remplacer un participant manquant par le lead. Chaque modèle doit approuver explicitement la même réponse avec un verdict JSON valide. Toute objection entraîne une correction puis un nouveau cycle ; les erreurs réseau ne valent jamais approbation. Il n'y a pas de plafond de cycles : `/strategie stop` annule la stratégie. Une erreur permanente de configuration (authentification, modèle ou endpoint) arrête la stratégie avec un état « non validé ».
+
+Les appels locaux de stratégie et de résumé utilisent l'API REST native LM Studio : `GET /api/v1/models` pour résoudre un identifiant réel et `POST /api/v1/chat` pour générer. Si l'authentification LM Studio est activée, configure le jeton dans l'environnement du moteur (`DANDY_LMSTUDIO_API_KEY`, `LMSTUDIO_API_KEY` ou `LM_API_TOKEN`) puis redémarre Dandy Harness. `DANDY_SUMMARY_MODEL` choisit le modèle local préféré.
 - **Stop** arrête un débat en cours.
-- Sous la spec du PO, **Valider la spec** et **Relancer le débat**.
-- Les consignes internes du débat sont repliées en une ligne (« Débat · tour 1/3 · PO »).
+- Sous la synthèse, **Valider la synthèse** et **Relancer le débat**.
+- Les consignes internes du débat sont repliées en une ligne (« Débat · tour 1/3 · participant 1 »).
 
 Les commandes restent disponibles en secours :
 
 | Commande | Effet |
 | --- | --- |
-| `/debat <besoin>` | 3 allers-retours au plus (moins si les deux écrivent `ACCORD`), puis le PO rédige la spec. |
+| `/debat <besoin>` | 3 allers-retours au plus (moins si les deux écrivent `ACCORD`), puis le modèle de séance rédige une synthèse neutre. Les rôles éventuels doivent être indiqués par l'humain dans sa demande. |
 | `/debat relancer [consigne]` | Relance 3 allers-retours sur la même séance, avec une consigne facultative. |
-| `/debat valider` | Codex implémente la spec, Claude relit, Codex corrige une fois au plus, Claude relit encore. |
+| `/debat valider` | Codex implémente la synthèse validée, Claude relit, Codex corrige une fois au plus, Claude relit encore. |
 | `/debat stop` | Arrête après l'intervention en cours. |
 | `/groupe on` · `/groupe off` | Active ou coupe le mode groupe. |
 

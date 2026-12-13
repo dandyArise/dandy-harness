@@ -1,7 +1,6 @@
 // Mode Débat de Dandy Harness.
-//   /debat <besoin>            PO (modèle de la séance, LM Studio) et architecte (Claude Code)
-//                              parlent à tour de rôle, 3 allers-retours max, puis le PO
-//                              rédige la spec.
+//   /debat <besoin>            Le modèle de séance et Claude débattent sans rôle imposé,
+//                              3 allers-retours max, puis le modèle de séance synthétise.
 //   /debat relancer [consigne] 3 nouveaux allers-retours, avec une consigne facultative.
 //   /debat valider             Codex implémente la spec, Claude relit ; une correction max.
 //   /debat stop                Arrête le débat après l'intervention en cours.
@@ -11,7 +10,7 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import { gatewayState, generateStrategy, startGateway } from './gateway.js'
+import { gatewayState, generateStrategy, resolveLmStudioModel, startGateway } from './gateway.js'
 import { decideTurnPriority, orchestrate, strategyNames } from './strategies.js'
 import { isSmallTalk } from './smalltalk.js'
 
@@ -72,39 +71,39 @@ async function speak(agent, selection, prompt, mode = 'debate') {
   return lastAssistantText(agent)
 }
 
-const PO_RULES = 'Tu es le Product Owner / chef de projet de l’équipe (rôle « po »). Concentre-toi sur le besoin, la valeur, les user stories et les critères d’acceptation. N’appelle aucun outil ni sous-agent : réponds directement, de façon concise.'
-const ARCH_RULES = 'Tu es l’architecte / tech lead de l’équipe (rôle « architect »). Challenge la proposition du PO : faisabilité, architecture, risques, alternatives. Tu peux lire le code du dossier courant si utile, sans le modifier. Réponds de façon concise.'
+const DEBATE_RULES = 'Respecte uniquement les rôles explicitement attribués par l’humain dans sa demande. Si aucun rôle n’est attribué, réponds sans rôle prédéfini. Réponds directement et de façon concise ; n’appelle aucun outil ni sous-agent.'
+const REVIEW_RULES = 'Respecte uniquement les rôles explicitement attribués par l’humain. Si aucun rôle n’est attribué, fais une revue technique neutre. Tu peux lire le code du dossier courant, sans le modifier.'
 const AGREE = 'Si tu es d’accord sans réserve avec la proposition actuelle, termine ton message par une dernière ligne contenant uniquement : ACCORD'
 
 async function runRounds(agent, state, opening) {
-  let poAgreed = false
-  let archAgreed = false
+  let firstAgreed = false
+  let secondAgreed = false
   for (let round = 1; round <= MAX_ROUNDS && !state.stop; round++) {
-    const poText = await speak(agent, state.po,
-      `[Débat · tour ${round}/${MAX_ROUNDS} · PO]\n${PO_RULES}\n${round === 1 ? opening : 'Réagis à la dernière intervention de l’architecte.'}\n${AGREE}`)
-    poAgreed = agreed(poText)
+    const firstText = await speak(agent, state.po,
+      `[Débat · tour ${round}/${MAX_ROUNDS} · participant 1]\n${DEBATE_RULES}\n${round === 1 ? opening : 'Réagis à la dernière intervention de l’autre participant.'}\n${AGREE}`)
+    firstAgreed = agreed(firstText)
     if (state.stop) break
-    if (round > 1 && poAgreed && archAgreed) break
-    const archText = await speak(agent, state.architect ?? ARCHITECT,
-      `[Débat · tour ${round}/${MAX_ROUNDS} · Architecte]\n${ARCH_RULES}\nRéponds à la dernière intervention du PO.\n${AGREE}`)
-    archAgreed = agreed(archText)
-    if (poAgreed && archAgreed) break
+    if (round > 1 && firstAgreed && secondAgreed) break
+    const secondText = await speak(agent, state.architect ?? ARCHITECT,
+      `[Débat · tour ${round}/${MAX_ROUNDS} · participant 2]\n${DEBATE_RULES}\nRéponds à la dernière intervention de l’autre participant.\n${AGREE}`)
+    secondAgreed = agreed(secondText)
+    if (firstAgreed && secondAgreed) break
   }
   if (state.stop) return
   await speak(agent, state.po,
-    `[Débat · Spécification · PO]\n${PO_RULES}\nRédige la spécification consolidée issue du débat : contexte, user stories, critères d’acceptation, décisions d’architecture retenues, hors périmètre, points ouverts. ${poAgreed && archAgreed ? 'Le PO et l’architecte sont d’accord.' : 'Le débat s’est arrêté à la limite de tours sans accord complet : liste les désaccords restants.'}\nN’ajoute aucune instruction sur les commandes : l’humain valide ou relance avec les boutons de l’app.`)
+    `[Débat · Synthèse]\n${DEBATE_RULES}\nRédige une synthèse consolidée issue du débat : besoin, propositions retenues, critères ou prochaines étapes utiles, hors périmètre, points ouverts. ${firstAgreed && secondAgreed ? 'Les deux participants ont marqué leur accord.' : 'Le débat s’est arrêté à la limite de tours sans accord complet : liste les désaccords restants.'}\nN’ajoute aucune instruction sur les commandes : l’humain valide ou relance avec les boutons de l’app.`)
 }
 
 async function runImplementation(agent, state) {
   gatewayState.codexSandbox = 'workspace-write'
   try {
-    const impl = `Tu es le développeur (rôle « dev »). Implémente dans le dossier courant la spécification validée par l’humain (dernier message « Spécification » du PO ci-dessus), avec les tests. Termine par un résumé des fichiers modifiés et des tests lancés.`
+    const impl = `Implémente dans le dossier courant la spécification validée par l’humain (dernier message « Synthèse » ci-dessus), avec les tests. Respecte les rôles explicitement attribués par l’humain ; sinon, n’en adopte aucun. Termine par un résumé des fichiers modifiés et des tests lancés.`
     await speak(agent, DEVELOPER, `[Débat · Implémentation · Codex]\n${impl}`)
     if (state.stop) return
-    const review = `[Débat · Revue · Architecte]\n${ARCH_RULES}\nRelis le travail du développeur dans le dossier courant (git diff) au regard de la spécification. Si tout est bon, termine par une ligne contenant uniquement : APPROUVÉ. Sinon, liste précisément les corrections à faire.`
+    const review = `[Débat · Revue]\n${REVIEW_RULES}\nRelis le travail dans le dossier courant (git diff) au regard de la synthèse validée. Si tout est bon, termine par une ligne contenant uniquement : APPROUVÉ. Sinon, liste précisément les corrections à faire.`
     const verdict = await speak(agent, ARCHITECT, review, 'review')
     if (state.stop || /(^|\n)\s*\**APPROUV[ÉE]\**\s*$/i.test(verdict.trim())) return
-    await speak(agent, DEVELOPER, '[Débat · Corrections · Codex]\nApplique les corrections demandées par l’architecte dans sa dernière revue, puis résume ce que tu as changé.')
+    await speak(agent, DEVELOPER, '[Débat · Corrections · Codex]\nApplique les corrections demandées dans la dernière revue, puis résume ce que tu as changé.')
     if (state.stop) return
     await speak(agent, ARCHITECT, `${review}\n(Seconde et dernière revue : ensuite la main revient à l’humain.)`, 'review')
   } finally {
@@ -138,6 +137,25 @@ function launchGroup(agent, state, work, restoreTo) {
   }, restoreTo)
 }
 
+async function resolveLocalModel(signal) {
+  let retries = 0
+  while (!signal.aborted) {
+    try { return await resolveLmStudioModel(signal) } catch (error) {
+      if (error?.retryable !== true) throw error
+      gatewayState.strategyStep = 'LM Studio · attente du serveur'
+      const delayMs = Math.min(30_000, 1000 * (2 ** Math.min(retries++, 5)))
+      await new Promise((resolve) => {
+        if (signal.aborted) return resolve()
+        let timer
+        const finish = () => { clearTimeout(timer); signal.removeEventListener('abort', finish); resolve() }
+        timer = setTimeout(finish, delayMs)
+        signal.addEventListener('abort', finish, { once: true })
+      })
+    }
+  }
+  return undefined
+}
+
 
 // ---- Mode groupe -------------------------------------------------------------------------
 // Hors débat, un message adressé à tout le monde (« à tous », « @claude »…) ou envoyé
@@ -148,9 +166,6 @@ const STRATEGY_FILE = join(homedir(), '.dandy-harness', 'strategy.json')
 const STRATEGIES = new Set(Object.keys(strategyNames))
 const strategyStepNames = Object.freeze({
   'relecture-correction': 'relecture et correction',
-  'participant-2': 'deuxième avis',
-  'participant-3': 'troisième avis',
-  synthese: 'synthèse',
   verification: 'vérification',
   correction: 'correction',
 })
@@ -293,19 +308,24 @@ function publishStrategy(agent, state, strategy, userRequest, draft, lead) {
   state.strategyController = controller
   gatewayState.strategyRunning = true
   gatewayState.strategyStep = `${strategyNames[strategy]} · préparation`
-  const leadModel = { provider: lead.provider, model: lead.model }
+  const leadModel = { provider: lead.provider, model: lead.provider === ARCHITECT.provider ? 'claude' : lead.provider === DEVELOPER.provider ? 'codex' : lead.model }
   const isLocal = ![ARCHITECT.provider, DEVELOPER.provider].includes(lead.provider)
-  const participants = [leadModel]
-  if (strategy === 'loop' || strategy === 'verifier') participants.push({ provider: ARCHITECT.provider, model: 'claude' })
-  if (strategy === 'swarm' || strategy === 'vote') {
-    participants.push({ provider: ARCHITECT.provider, model: 'claude' })
-    participants.push({ provider: 'lmstudio-http', model: `lmstudio:${lead.model}` })
-  }
-  const warnings = strategy === 'swarm' || strategy === 'vote'
-    ? [`le troisième participant réutilise le modèle de séance${isLocal ? ' via LM Studio' : ''} ; avis non indépendant`]
-    : []
   launch(agent, state, async () => {
     try {
+      let participants = [leadModel]
+      if (strategy === 'loop' || strategy === 'verifier') participants.push({ provider: ARCHITECT.provider, model: 'claude' })
+      if (strategy === 'swarm' || strategy === 'vote') {
+        const candidates = [leadModel, { provider: ARCHITECT.provider, model: 'claude' }, { provider: DEVELOPER.provider, model: 'codex' }]
+        if (!isLocal) {
+          const localModel = await resolveLocalModel(controller.signal)
+          if (!localModel) return
+          candidates.push({ provider: 'lmstudio-http', model: `lmstudio:${localModel}` })
+        }
+        participants = [...new Map(candidates.map((participant) => {
+          const model = String(participant.model).replace(/^lmstudio:/, '')
+          return [`${participant.provider}:${model}`.toLowerCase(), participant]
+        })).values()]
+      }
       const result = await orchestrate({
         strategy, userRequest, draft, participants, signal: controller.signal,
         generate: async ({ model, prompt, signal, role }) => {
@@ -313,18 +333,30 @@ function publishStrategy(agent, state, strategy, userRequest, draft, lead) {
           return generateStrategy(model, prompt, signal)
         },
       })
-      if (controller.signal.aborted || result.status === 'cancelled' || !result.finalText) return
-      result.warnings.unshift(...warnings)
+      if (controller.signal.aborted || result.status === 'cancelled') return
+      const consensusStrategy = strategy === 'swarm' || strategy === 'vote'
+      if (consensusStrategy && result.status !== 'ok') {
+        result.finalText = undefined
+        result.warnings.unshift('Aucune réponse validée : le consensus unanime n’est pas atteint.')
+      } else if (!result.finalText) return
       const verificationOk = (() => { try { return JSON.parse(result.steps[0]?.text)?.status === 'OK' } catch { return false } })()
       if (result.finalText === draft && !result.warnings.length && !(strategy === 'verifier' && verificationOk)) return
-      const planned = strategy === 'solo' ? 1 : strategy === 'loop' ? 2 : strategy === 'verifier' ? (verificationOk ? 2 : 3) : strategy === 'swarm' ? 4 : 3
+      const planned = strategy === 'solo' ? 1 : strategy === 'loop' ? 2 : strategy === 'verifier' ? (verificationOk ? 2 : 3) : 3
       const done = 1 + result.steps.length
-      const status = strategy === 'verifier' && verificationOk
-        ? 'Vérifier · validé par le vérificateur (sans garantie d’exactitude)' : `${strategyNames[strategy]} · ${done}/${planned} appels${result.warnings.length ? ` · ${result.warnings.join('; ')}` : ''}`
-      const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char])
-      const steps = result.steps.map((step) => `<li><strong>${escapeHtml(step.role)}</strong> — ${escapeHtml(step.model)} — ${escapeHtml(step.status)}${step.text ? `<br>${escapeHtml(step.text)}` : ''}${step.errorCode ? ` (${escapeHtml(step.errorCode)})` : ''}</li>`).join('')
-      gatewayState.strategyText = `${status}\n\n${result.finalText}\n\n<details><summary>Étapes</summary><ol>${steps}</ol></details>`
+      const status = consensusStrategy
+        ? `${strategyNames[strategy]} · ${result.status === 'ok' ? 'consensus unanime' : 'non validé'} · ${result.rounds ?? 0} cycles · ${result.calls ?? result.steps.length} appels`
+        : strategy === 'verifier' && verificationOk
+          ? 'Vérifier · validé par le vérificateur (sans garantie d’exactitude)'
+          : `${strategyNames[strategy]} · ${done}/${planned} appels`
+      const recentSteps = result.steps.slice(-12).map((step) => `- ${step.role} — ${step.model} — ${step.status}${step.errorCode ? ` (${step.errorCode})` : ''}`).join('\n')
+      const finalText = result.status === 'ok' ? result.finalText : `Aucune réponse validée. ${result.warnings.join(' ')}`
+      gatewayState.strategyText = `${status}\n\n${finalText}${recentSteps ? `\n\nAppels récents :\n${recentSteps}` : ''}`
       await speak(agent, { provider: 'dandy-strategy', model: 'strategie' }, `[Stratégie - ${strategyNames[strategy]}]`, 'chat')
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        gatewayState.strategyText = `${strategyNames[strategy]} · non validé\n\nAucune réponse validée. ${String(error?.message ?? 'Erreur de stratégie')}`
+        await speak(agent, { provider: 'dandy-strategy', model: 'strategie' }, `[Stratégie - ${strategyNames[strategy]}]`, 'chat')
+      }
     } finally {
       gatewayState.strategyText = undefined
       if (state.strategyController === controller) {
@@ -353,7 +385,6 @@ function maybeGroupReply(agent) {
   const othersAlready = answers.some((m) => m?.source?.provider && m.source.provider !== lead.provider)
   if (!answers.length && fallback(agent, turn, text, lead)) return
   if (!answers.length || othersAlready) return
-  const groupRequested = gatewayState.groupOn || TO_ALL.test(text)
   const priority = decideTurnPriority({
     debating: gatewayState.debating > 0,
     orchestrationRunning: gatewayState.strategyRunning || gatewayState.groupRunning || gatewayState.taskRunning,

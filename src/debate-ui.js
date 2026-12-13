@@ -1,7 +1,7 @@
 // Interface du mode Débat et du mode groupe (plugin moteur dandy-debate), sans commandes à taper.
 // - Au-dessus du champ de saisie : « Débattre » envoie le texte saisi comme sujet de débat,
 //   l'interrupteur « Tous » fait répondre Claude après le lead à chaque message.
-// - Sous la spécification du PO : Valider, Relancer, Stop.
+// - Sous la synthèse : Valider, Relancer, Stop.
 // - Les consignes internes du débat ([Débat · …], [Groupe · …]) sont repliées en une ligne.
 // Les commandes /debat et /groupe restent utilisables en secours.
 (() => {
@@ -20,7 +20,6 @@
     .dh-debate-bar .dh-strategy { font: 12px system-ui, sans-serif; color: inherit; background: transparent; padding: 3px 7px; border-radius: 999px; }
     .dh-debate-bar .dh-strategy-wrap { display: inline-flex; align-items: center; gap: 4px; font: 12px system-ui, sans-serif; opacity: .85; }
     .dh-debate-bar .dh-strategy-label { opacity: .7; }
-    .dh-debate-bar .dh-all[aria-disabled="true"] { opacity: .42; cursor: not-allowed; }
     .dh-debate-bar .dh-hint { font: 12px system-ui, sans-serif; opacity: .55; }
     .dh-debate-bar .dh-usage { margin-left: auto; font: 11px system-ui, sans-serif; opacity: .6; }
     .dh-usage b { font-weight: 600; }
@@ -96,23 +95,22 @@
         hint.textContent = '';
         debate.setAttribute('aria-pressed', 'true');
         submit(`/debat ${text}`);
-      }, { title: 'Le PO et Claude débattent du texte saisi (3 tours max), puis le PO rédige la spec' });
+      }, { title: 'Le modèle de séance et Claude débattent du texte saisi (3 tours max), puis le modèle de séance rédige une synthèse sans rôle imposé' });
       const all = button('Tous', (b) => {
-        if (b.getAttribute('aria-disabled') === 'true') return;
         const on = b.getAttribute('aria-pressed') !== 'true';
         b.setAttribute('aria-pressed', String(on));
         groupOn = on;
         submit(`/groupe ${on ? 'on' : 'off'}`);
-      }, { title: 'Discussion de groupe dans toutes les séances : le lead répond, Claude objecte, le lead conclut par une décision' });
+      }, { title: 'Activer ou désactiver le mode groupe pour les réponses Solo ; le bouton reste actif avec une stratégie' });
       const strategy = document.createElement('select');
       strategy.className = 'dh-strategy';
       strategy.setAttribute('aria-label', 'Stratégie');
-      strategy.title = 'Une stratégie non Solo remplace la discussion Tous pour ce tour';
+      strategy.title = 'Une stratégie non Solo dirige le tour ; un message adressé explicitement à tous force le groupe';
       for (const [value, label, title] of [
         ['solo', 'Solo · 1 appel', 'Réponse directe du modèle de séance'],
         ['loop', 'Loop · 2 appels', 'Réponse puis relecture et correction'],
-        ['swarm', 'Swarm · 4 appels', 'Trois réponses puis synthèse'],
-        ['vote', 'Vote · 3 appels', 'Trois réponses, majorité déterministe'],
+        ['swarm', 'Swarm · unanimité', 'Tous les modèles distincts valident la même réponse ; les désaccords déclenchent une correction et un nouveau cycle'],
+        ['vote', 'Vote · unanimité', 'Chaque modèle distinct approuve la même réponse ; sans accord, le vote reprend après correction'],
         ['verifier', 'Vérifier · 2 ou 3 appels', 'Contrôle puis correction si nécessaire'],
       ]) {
         const option = document.createElement('option');
@@ -158,7 +156,7 @@
           const label = `${m[1]} · ${m[2]}`;
           if (node.getAttribute('data-dh-internal') !== label) node.setAttribute('data-dh-internal', label);
         }
-        afterSpec = !!m && /Spécification/.test(m[2]);
+        afterSpec = !!m && /Synthèse|Spécification/.test(m[2]);
         afterGroup = !!m && m[1] === 'Groupe';
         return;
       }
@@ -170,7 +168,7 @@
       if (node.querySelector('.dh-spec-actions')) return;
       const actions = document.createElement('div');
       actions.className = 'dh-spec-actions';
-      const ok = button('Valider la spec', () => submit('/debat valider'), { title: 'Codex implémente, puis Claude relit' });
+      const ok = button('Valider la synthèse', () => submit('/debat valider'), { title: 'Codex implémente, puis Claude relit' });
       ok.className = 'dh-primary';
       const again = button('Relancer le débat', () => {
         setComposer('/debat relancer ');
@@ -239,10 +237,9 @@
       if (u.strategy && strategyMenu) strategyMenu.value = u.strategy;
       document.querySelector('.dh-debate-bar .dh-all')?.setAttribute('aria-pressed', String(groupOn));
       const all = document.querySelector('.dh-debate-bar .dh-all');
-      if (all) {
-        all.setAttribute('aria-disabled', String(u.groupSuppressed === true));
-        all.title = u.groupSuppressed === true ? 'Inactif pour ce tour : une stratégie non Solo remplace la discussion Tous' : 'Discussion de groupe dans toutes les séances';
-      }
+      if (all) all.title = groupOn
+        ? 'Tous est actif pour Solo. Le bouton reste cliquable même avec une stratégie.'
+        : 'Tous est désactivé. Cliquer pour activer le mode groupe en Solo.';
       // « Débattre » en couleur tant qu'un débat (ou son implémentation) est en cours.
       document.querySelector('.dh-debate-bar .dh-debate')?.setAttribute('aria-pressed', String(u.debating === true));
       const busy = u.debating === true || u.strategyRunning === true || u.taskRunning === true || u.groupRunning === true;

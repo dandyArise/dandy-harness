@@ -53,7 +53,7 @@ Avec pnpm, Rust MSVC et les outils C++ Visual Studio disponibles :
 ```
 
 Le script vérifie le SHA-256 officiel de Node 24, embarque son exécutable et sa
-licence, puis produit `target/installer/x86_64-pc-windows-msvc/release/bundle/nsis/Dandy Harness_0.1.0_x64-setup.exe`.
+licence, puis produit `target/installer/x86_64-pc-windows-msvc/release/bundle/nsis/Dandy Harness_0.1.1_x64-setup.exe`.
 L'installation est par utilisateur, dans `%LOCALAPPDATA%/Dandy Harness`.
 Le script prépare les paquets locaux vérifiés et leurs dépendances de production
 dans un dossier isolé, puis embarque ce moteur avec Node. Le checkout est requis

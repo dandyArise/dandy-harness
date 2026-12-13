@@ -7,8 +7,10 @@ test('priorité de tour : débat et orchestration active bloquent les autres mod
   assert.equal(decideTurnPriority({ orchestrationRunning: true, strategy: 'loop', groupOn: true }), 'busy')
 })
 
-test('stratégie non Solo remplace Tous et les demandes explicites au groupe', () => {
-  assert.equal(decideTurnPriority({ strategy: 'vote', groupOn: true, explicitToAll: true }), 'strategy')
+test('une stratégie garde la priorité sur Tous, une demande explicite force le groupe', () => {
+  assert.equal(decideTurnPriority({ strategy: 'vote', groupOn: true, explicitToAll: true }), 'group')
+  assert.equal(decideTurnPriority({ strategy: 'vote', groupOn: true }), 'strategy')
+  assert.equal(decideTurnPriority({ strategy: 'vote', groupOn: false }), 'strategy')
   assert.equal(decideTurnPriority({ strategy: 'solo', groupOn: true }), 'group')
   assert.equal(decideTurnPriority({ strategy: 'solo', explicitToAll: true }), 'group')
 })
@@ -38,28 +40,52 @@ test('loop relit et retourne directement le texte final', async () => {
   assert.equal(f.calls.length + 1, 2)
 })
 
-test('swarm collecte en parallèle puis synthétise', async () => {
-  const f = fake(['Avis B', 'Avis C', 'Synthèse'])
-  const out = await orchestrate({ strategy: 'swarm', draft: 'Avis A', userRequest: 'Question', participants: participantList, generate: f.generate })
-  assert.equal(out.finalText, 'Synthèse')
-  assert.equal(f.calls.length + 1, 4)
-  assert.equal(out.steps.length, 3)
+test('swarm ne valide le brouillon qu’après accord unanime', async () => {
+  const ok = '{"decision":"APPROVE"}'
+  const f = fake([ok, '{"decision":"REVISE","reasons":"Préciser le sujet."}', ok, 'Réponse précisée', ok, ok, ok])
+  const out = await orchestrate({ strategy: 'swarm', draft: 'Réponse initiale', userRequest: 'Question', participants: participantList, generate: f.generate, limits: { retryDelayMs: 1 } })
+  assert.equal(out.finalText, 'Réponse précisée')
+  assert.equal(out.status, 'ok')
+  assert.equal(out.rounds, 2)
+  assert.equal(out.calls, 7)
 })
 
-test('vote choisit la majorité normalisée sans arbitrage', async () => {
-  const f = fake(['avis !', 'AVIS.'])
-  const out = await orchestrate({ strategy: 'vote', draft: 'Avis', userRequest: 'Question', participants: participantList, generate: f.generate })
-  assert.equal(out.finalText, 'Avis')
+test('vote attend l’approbation de tous les modèles distincts', async () => {
+  const ok = '{"decision":"APPROVE"}'
+  const f = fake([ok, ok, ok])
+  const out = await orchestrate({ strategy: 'vote', draft: 'Réponse proposée', userRequest: 'Question', participants: participantList, generate: f.generate })
+  assert.equal(out.finalText, 'Réponse proposée')
+  assert.equal(out.status, 'ok')
   assert.deepEqual(out.warnings, [])
-  assert.equal(f.calls.length + 1, 3)
+  assert.equal(out.calls, 3)
 })
 
-test('vote en égalité retient le principal et signale l’absence de consensus', async () => {
-  const f = fake(['Autre réponse', 'Encore autre'])
-  const out = await orchestrate({ strategy: 'vote', draft: 'Réponse principale', userRequest: 'Question', participants: participantList, generate: f.generate })
-  assert.equal(out.finalText, 'Réponse principale')
-  assert.ok(out.warnings.includes('absence de consensus'))
-  assert.equal(f.calls.length + 1, 3)
+test('vote ne compte jamais une erreur de génération comme un accord', async () => {
+  const ok = '{"decision":"APPROVE"}'
+  let failed = false
+  let calls = 0
+  const out = await orchestrate({ strategy: 'vote', draft: 'Réponse', userRequest: 'Question', participants: participantList,
+    limits: { retryDelayMs: 1 }, generate: async ({ model }) => {
+      calls++
+      if (model === 'aux' && !failed) { failed = true; throw new Error('panne temporaire') }
+      return { text: ok }
+    } })
+  assert.equal(out.status, 'ok')
+  assert.equal(out.finalText, 'Réponse')
+  assert.equal(out.calls, 4)
+  assert.equal(calls, 4)
+})
+
+test('une approbation noyée dans de la prose est refusée', async () => {
+  let malformed = true
+  const out = await orchestrate({ strategy: 'vote', draft: 'Réponse', userRequest: 'Question', participants: participantList,
+    limits: { retryDelayMs: 1 }, generate: async ({ model }) => {
+      if (model === 'aux' && malformed) { malformed = false; return { text: 'APPROVE — ça semble bon.' } }
+      return { text: '{"decision":"APPROVE"}' }
+    } })
+  assert.equal(out.status, 'ok')
+  assert.equal(out.rounds, 2)
+  assert.ok(out.steps.some((step) => step.errorCode === 'INVALID_VALIDATION'))
 })
 
 test('vérifier OK fait deux appels, sans correction', async () => {
@@ -83,16 +109,23 @@ test('vérifier corrige si la sortie du contrôle est mal formée', async () => 
   assert.equal(f.calls.length + 1, 3)
 })
 
-test('swarm synthétise malgré l’échec d’un participant', async () => {
-  let call = 0
-  const out = await orchestrate({ strategy: 'swarm', draft: 'Avis A', userRequest: 'Question', participants: participantList,
-    generate: async () => { call++; if (call === 1) throw new Error('indisponible'); return { text: call === 2 ? 'Avis C' : 'Synthèse' } } })
-  assert.equal(out.finalText, 'Synthèse')
-  assert.equal(call + 1, 4)
-  assert.equal(out.status, 'partial')
+test('Vote s’arrête sans résultat validé sur une erreur permanente d’authentification', async () => {
+  const out = await orchestrate({ strategy: 'vote', draft: 'Réponse', userRequest: 'Question', participants: participantList,
+    generate: async () => { throw Object.assign(new Error('auth requise'), { code: 'LMSTUDIO_AUTH_REQUIRED', retryable: false }) } })
+  assert.equal(out.finalText, undefined)
+  assert.equal(out.status, 'blocked')
+  assert.ok(out.warnings[0].includes('LMSTUDIO_AUTH_REQUIRED'))
 })
 
-test('stop avant synthèse renvoie cancelled et aucun appel de synthèse', async () => {
+test('les doublons ne comptent qu’une fois dans le consensus', async () => {
+  const participants = [{ provider: 'local', model: 'même' }, { provider: 'local', model: 'lmstudio:même' }, { provider: 'claude', model: 'claude' }]
+  const f = fake(['{"decision":"APPROVE"}', '{"decision":"APPROVE"}'])
+  const out = await orchestrate({ strategy: 'swarm', draft: 'Réponse', userRequest: 'Question', participants, generate: f.generate })
+  assert.equal(out.status, 'ok')
+  assert.equal(out.calls, 2)
+})
+
+test('stop pendant un appel renvoie cancelled sans résultat validé', async () => {
   const controller = new AbortController()
   let calls = 0
   const out = await orchestrate({ strategy: 'swarm', draft: 'Principal', userRequest: 'Question', participants: participantList,
@@ -100,4 +133,19 @@ test('stop avant synthèse renvoie cancelled et aucun appel de synthèse', async
   assert.equal(out.status, 'cancelled')
   assert.equal(out.finalText, undefined)
   assert.equal(calls + 1, 2)
+})
+
+test('stop interrompt aussi l’attente entre deux cycles', async () => {
+  const controller = new AbortController()
+  const objection = '{"decision":"REVISE","reasons":"À corriger."}'
+  const started = Date.now()
+  const out = await orchestrate({ strategy: 'swarm', draft: 'Réponse', userRequest: 'Question', participants: participantList,
+    signal: controller.signal, limits: { retryDelayMs: 100 }, generate: async ({ role }) => {
+      if (role.startsWith('validation-')) return { text: objection }
+      setTimeout(() => controller.abort(), 10)
+      return { text: 'Réponse' }
+    } })
+  assert.equal(out.status, 'cancelled')
+  assert.equal(out.finalText, undefined)
+  assert.ok(Date.now() - started < 500)
 })

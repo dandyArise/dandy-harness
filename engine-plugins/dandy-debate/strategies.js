@@ -5,18 +5,19 @@ export function decideTurnPriority({ debating = false, orchestrationRunning = fa
   if (debating) return 'debate'
   if (orchestrationRunning) return 'busy'
   if (timeline) return 'timeline'
+  if (explicitToAll) return 'group'
   if (strategy !== 'solo') return 'strategy'
-  if (groupOn || explicitToAll) return 'group'
+  if (groupOn) return 'group'
   return 'solo'
 }
 
 const cancelled = (signal) => signal?.aborted === true
-const normalize = (text) => String(text ?? '').trim().toLocaleLowerCase('fr').replace(/\s+/g, ' ').replace(/^[\p{P}\p{S}]+|[\p{P}\p{S}]+$/gu, '')
 
 async function call(generate, role, model, prompt, steps, signal) {
   if (cancelled(signal)) return undefined
   const step = { stepId: `${role}-${steps.length + 1}`, role, model, status: 'ok' }
   steps.push(step)
+  if (steps.length > 40) steps.shift()
   try {
     const result = await generate({ role, model, prompt, signal })
     if (cancelled(signal)) { step.status = 'cancelled'; return undefined }
@@ -27,12 +28,44 @@ async function call(generate, role, model, prompt, steps, signal) {
   } catch (error) {
     step.status = cancelled(signal) ? 'cancelled' : error?.name === 'TimeoutError' ? 'timeout' : 'error'
     step.errorCode = cancelled(signal) ? 'ABORTED' : error?.name === 'TimeoutError' ? 'TIMEOUT' : error?.code ?? 'GENERATION_FAILED'
+    step.errorMessage = cancelled(signal) ? undefined : String(error?.message ?? 'Erreur de génération').slice(0, 240)
+    step.retryable = cancelled(signal) ? false : error?.retryable !== false
     return undefined
   }
 }
 
-function result(strategy, steps, finalText, warnings = [], status = 'ok') {
-  return { strategy, status, ...(finalText ? { finalText } : {}), steps, warnings }
+function result(strategy, steps, finalText, warnings = [], status = 'ok', metadata = {}) {
+  return { strategy, status, ...(finalText ? { finalText } : {}), steps, warnings, ...metadata }
+}
+
+function parseDecision(text) {
+  try {
+    const json = String(text).trim().replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')
+    const parsed = JSON.parse(json)
+    if (parsed?.decision === 'APPROVE' && Object.keys(parsed).length === 1) return { decision: 'APPROVE' }
+    if (parsed?.decision === 'REVISE' && Object.keys(parsed).length === 2 && typeof parsed.reasons === 'string' && parsed.reasons.trim()) {
+      return { decision: 'REVISE', reasons: parsed.reasons.trim() }
+    }
+  } catch {}
+  return undefined
+}
+
+function participantKey(participant) {
+  const model = String(participant?.model ?? '').replace(/^lmstudio:/, '')
+  return `${participant?.provider ?? 'model'}:${model}`.toLocaleLowerCase('en')
+}
+
+function waitForRetry(signal, delayMs) {
+  return new Promise((resolve) => {
+    if (cancelled(signal)) return resolve()
+    const finish = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', finish)
+      resolve()
+    }
+    const timer = setTimeout(finish, delayMs)
+    signal?.addEventListener('abort', finish, { once: true })
+  })
 }
 
 /** Orchestrateur pur : `generate` est injecté pour garder les tests sans fournisseur réel. */
@@ -61,37 +94,86 @@ export async function orchestrate({ strategy, userRequest, draft, participants =
   }
 
   if (strategy === 'swarm' || strategy === 'vote') {
-    const peers = [main, ...participants.slice(1, 3)]
-    while (peers.length < 3) { peers.push(main); warnings.push('participant remplacé par le modèle principal ; avis non indépendant') }
-    const replies = await Promise.all(peers.map((peer, i) => i === 0
-      ? Promise.resolve({ text, model: peer.model, role: 'principal' })
-      : call(callWithTimeout, `participant-${i + 1}`, peer.model,
-        `Réponds indépendamment à la demande. N'invente pas de faits.\n\n${userRequest}`, steps, signal).then((t) => ({ text: t, model: peer.model, role: `participant-${i + 1}` }))))
-    if (cancelled(signal)) return result(strategy, steps, undefined, warnings, 'cancelled')
-    const available = replies.filter((x) => x.text)
-    if (strategy === 'vote') {
-      if (!available.length) return result(strategy, steps, undefined, warnings, 'error')
-      const groups = new Map()
-      for (const reply of available) {
-        const key = normalize(reply.text)
-        groups.set(key, [...(groups.get(key) ?? []), reply])
+    const peers = [...new Map(participants.map((participant) => [participantKey(participant), participant])).values()]
+    if (peers.length < 2) return result(strategy, steps, undefined, ['Au moins deux modèles distincts sont requis.'], 'blocked')
+    const approved = new Set()
+    const reasons = new Map()
+    const stats = { rounds: 0, calls: 0 }
+    let candidate = text
+    let retryCount = 0
+
+    while (!cancelled(signal)) {
+      stats.rounds++
+      const pending = peers.filter((peer) => !approved.has(participantKey(peer)))
+      const reviews = await Promise.all(pending.map(async (peer, index) => {
+        const role = `validation-${stats.rounds}-${index + 1}`
+        const review = await call(callWithTimeout, role, peer.model,
+          `Évalue la même réponse proposée au regard de la demande. APPROUVE uniquement si elle répond correctement, sans erreur factuelle importante, omission bloquante ni contradiction. Sinon, demande une correction précise. Réponds uniquement en JSON strict : {"decision":"APPROVE"} ou {"decision":"REVISE","reasons":"motifs précis"}.\n\nDemande :\n${userRequest}\n\nRéponse à valider :\n${candidate}`,
+          steps, signal)
+        stats.calls++
+        return { peer, role, review }
+      }))
+      if (cancelled(signal)) return result(strategy, steps, undefined, warnings, 'cancelled', stats)
+
+      let madeProgress = false
+      let permanentFailure
+      for (const { peer, role, review } of reviews) {
+        if (!review) {
+          const failedStep = [...steps].reverse().find((step) => step.role === role && step.model === peer.model)
+          if (failedStep?.retryable === false) permanentFailure ??= failedStep
+          continue
+        }
+        const decision = parseDecision(review)
+        if (!decision) {
+          const failedStep = [...steps].reverse().find((step) => step.role === role && step.model === peer.model)
+          if (failedStep) { failedStep.status = 'error'; failedStep.errorCode = 'INVALID_VALIDATION' }
+          continue
+        }
+        if (decision.decision === 'APPROVE') {
+          approved.add(participantKey(peer))
+          reasons.delete(participantKey(peer))
+          madeProgress = true
+        } else {
+          reasons.set(participantKey(peer), decision.reasons)
+        }
       }
-      const winner = [...groups.values()].sort((a, b) => b.length - a.length)[0]
-      const majority = winner.length > available.length / 2
-      const chosen = majority ? winner[0] : available.find((x) => x.role === 'principal') ?? available[0]
-      if (!majority) warnings.push('absence de consensus')
-      if (available.length === 1) warnings.push('une seule réponse disponible')
-      return result(strategy, steps, chosen.text, warnings, available.length < 3 ? 'partial' : 'ok')
+
+      if (permanentFailure) {
+        return result(strategy, steps, undefined,
+          [`Consensus bloqué : ${permanentFailure.errorCode}. ${permanentFailure.errorMessage ?? 'Corrige la configuration puis relance la stratégie.'}`],
+          'blocked', stats)
+      }
+      if (approved.size === peers.length) {
+        return result(strategy, steps, candidate, [], 'ok', stats)
+      }
+
+      if (reasons.size) {
+        const synthesisModel = limits.synthesisModel ?? main.model
+        const revised = await call(callWithTimeout, `correction-${stats.rounds}`, synthesisModel,
+          `Révise la réponse pour traiter les objections des modèles évaluateurs. Ne prétends pas qu'il existe un consensus avant la nouvelle validation unanime. Rends uniquement la réponse révisée.\n\nDemande :\n${userRequest}\n\nRéponse actuelle :\n${candidate}\n\nObjections :\n${[...reasons.values()].map((reason) => `- ${reason}`).join('\n')}`,
+          steps, signal)
+        stats.calls++
+        if (cancelled(signal)) return result(strategy, steps, undefined, warnings, 'cancelled', stats)
+        if (revised && revised !== candidate) {
+          candidate = revised
+          approved.clear()
+          reasons.clear()
+          madeProgress = true
+        }
+        const correctionStep = [...steps].reverse().find((step) => step.role === `correction-${stats.rounds}`)
+        if (!revised && correctionStep?.retryable === false) {
+          return result(strategy, steps, undefined,
+            [`Consensus bloqué : ${correctionStep.errorCode}. ${correctionStep.errorMessage ?? 'Le modèle de correction ne répond pas.'}`],
+            'blocked', stats)
+        }
+      }
+
+      retryCount = madeProgress ? 0 : retryCount + 1
+      const baseDelay = Number.isFinite(limits.retryDelayMs) ? limits.retryDelayMs : 1000
+      const delay = Math.min(30_000, baseDelay * (2 ** Math.min(retryCount, 5)))
+      await waitForRetry(signal, delay)
     }
-    if (available.length < 2) return result(strategy, steps, available.find((x) => x.role === 'principal')?.text ?? available[0]?.text,
-      [...warnings, 'moins de deux participants disponibles'], available.length ? 'partial' : 'error')
-    const synthesisModel = limits.synthesisModel ?? main.model
-    const synthesized = await call(callWithTimeout, 'synthese', synthesisModel,
-      `Synthétise les réponses en répondant à la demande. Signale les désaccords significatifs sans inventer de consensus.\n\nDemande :\n${userRequest}\n\n${available.map((x, i) => `Réponse ${i + 1} (${x.role}) :\n${x.text}`).join('\n\n')}`, steps, signal)
-    if (!synthesized) warnings.push('synthèse indisponible')
-    if (available.length < 3) warnings.push('participant manquant')
-    return result(strategy, steps, synthesized ?? (available.find((x) => x.role === 'principal')?.text ?? available[0].text), warnings,
-      cancelled(signal) ? 'cancelled' : synthesized && available.length === 3 ? 'ok' : 'partial')
+    return result(strategy, steps, undefined, warnings, 'cancelled', stats)
   }
 
   const verifier = participants[1] ?? main

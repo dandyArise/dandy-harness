@@ -26,6 +26,7 @@ const MODELS = [
 
 const LMSTUDIO = (process.env.DANDY_LMSTUDIO_URL || 'http://127.0.0.1:1234').replace(/\/$/, '')
 const SUMMARY_MODEL = process.env.DANDY_SUMMARY_MODEL || 'qwen/qwen4-35b-a3b'
+const LMSTUDIO_API_KEY = process.env.DANDY_LMSTUDIO_API_KEY || process.env.LMSTUDIO_API_KEY || process.env.LM_API_TOKEN || ''
 const KEEP_RECENT = 3 // débat/revue : messages récents repris avant la consigne
 const RECENT_MAX_CHARS = 6000 // limite par section de message, pas une limite de taille totale du prompt
 const HISTORY_TURNS = 6 // discussion : messages antérieurs individuels, pas des échanges complets
@@ -70,18 +71,71 @@ export async function generateStrategy(model, prompt, signal) {
   if (model === 'claude') output = await askClaude(prompt, undefined, undefined, signal, 'chat')
   else if (model === 'codex') output = await askCodex(prompt, undefined, signal, 'chat', 'read-only')
   else {
-    const response = await fetch(`${LMSTUDIO}/v1/chat/completions`, {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: lmModel, messages: [{ role: 'user', content: prompt }] }), signal,
+    const response = await fetch(`${LMSTUDIO}/api/v1/chat`, {
+      method: 'POST', headers: lmStudioHeaders(),
+      body: JSON.stringify({ model: lmModel, input: prompt, store: false }), signal,
     })
-    if (!response.ok) throw new Error(`LM Studio indisponible (${response.status})`)
+    if (!response.ok) throw lmStudioHttpError(response.status, 'chat')
     const data = await response.json()
-    output = { text: String(data?.choices?.[0]?.message?.content ?? '').trim(), input: data.usage?.prompt_tokens ?? 0, output: data.usage?.completion_tokens ?? 0 }
+    if (!Array.isArray(data?.output)) {
+      const detail = String(data?.error?.message ?? data?.error ?? data?.message ?? '').slice(0, 180)
+      if (detail) throw Object.assign(new Error(`Réponse LM Studio inattendue : ${detail}`), { code: 'LMSTUDIO_INVALID_RESPONSE', retryable: false })
+    }
+    output = {
+      text: String(data?.output?.filter((item) => item?.type === 'message').map((item) => item.content ?? '').join('\n') ?? '').trim(),
+      input: data?.stats?.input_tokens ?? 0,
+      output: data?.stats?.total_output_tokens ?? 0,
+    }
+    if (!output.text) throw Object.assign(new Error('LM Studio /api/v1/chat a retourné une réponse vide.'), { code: 'LMSTUDIO_EMPTY_RESPONSE', retryable: true })
   }
   const who = model === 'claude' ? 'claude' : model === 'codex' ? 'codex' : 'local'
   addUsage(who, output)
   if (who === 'local') gatewayState.usage.local.model = lmModel
   return { text: output.text, usage: { inputTokens: output.input, outputTokens: output.output } }
+}
+
+function lmStudioHeaders() {
+  return {
+    'Content-Type': 'application/json',
+    ...(LMSTUDIO_API_KEY ? { Authorization: `Bearer ${LMSTUDIO_API_KEY}` } : {}),
+  }
+}
+
+function lmStudioHttpError(status, endpoint) {
+  const code = status === 401 || status === 403 ? 'LMSTUDIO_AUTH_REQUIRED'
+    : status === 404 || status === 405 ? 'LMSTUDIO_ENDPOINT_UNSUPPORTED'
+      : status >= 400 && status < 500 && status !== 408 && status !== 429 ? 'LMSTUDIO_REQUEST_REJECTED'
+        : 'LMSTUDIO_UNAVAILABLE'
+  const message = code === 'LMSTUDIO_AUTH_REQUIRED'
+    ? `LM Studio refuse l'authentification (${status}). Configure DANDY_LMSTUDIO_API_KEY, LMSTUDIO_API_KEY ou LM_API_TOKEN dans l'environnement du moteur.`
+    : `LM Studio ${endpoint} indisponible (${status}).`
+  return Object.assign(new Error(message), { code, retryable: code === 'LMSTUDIO_UNAVAILABLE' })
+}
+
+/** Choisit un identifiant réel de modèle retourné par l'API native LM Studio. */
+export async function resolveLmStudioModel(signal) {
+  const timeout = AbortSignal.timeout(10_000)
+  const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout
+  let response
+  try {
+    response = await fetch(`${LMSTUDIO}/api/v1/models`, {
+      method: 'GET', headers: lmStudioHeaders(), signal: requestSignal,
+    })
+  } catch (error) {
+    if (signal?.aborted) throw error
+    throw Object.assign(new Error('LM Studio ne répond pas à GET /api/v1/models.'), { code: 'LMSTUDIO_UNAVAILABLE', retryable: true, cause: error })
+  }
+  if (!response.ok) throw lmStudioHttpError(response.status, 'models')
+  const data = await response.json()
+  const models = Array.isArray(data?.models) ? data.models.filter((item) => item?.type === 'llm' && typeof item.key === 'string') : []
+  if (!models.length) throw Object.assign(new Error('LM Studio ne retourne aucun modèle LLM utilisable.'), { code: 'LMSTUDIO_NO_MODELS', retryable: false })
+  const configured = process.env.DANDY_SUMMARY_MODEL || SUMMARY_MODEL
+  const preferred = models.find((item) => item.key === configured)
+  if (preferred) return preferred.key
+  const loaded = models.filter((item) => Array.isArray(item.loaded_instances) && item.loaded_instances.length > 0)
+  if (loaded.length === 1) return loaded[0].key
+  if (models.length === 1) return models[0].key
+  throw Object.assign(new Error(`Plusieurs modèles LM Studio sont disponibles ; configure DANDY_SUMMARY_MODEL avec un identifiant de la liste /api/v1/models (modèle conseillé : ${configured}).`), { code: 'LMSTUDIO_MODEL_AMBIGUOUS', retryable: false })
 }
 
 function textOf(content) {
@@ -94,25 +148,24 @@ const LABEL = { user: 'HUMAIN / MODÉRATEUR', assistant: 'AUTRE AGENT', tool: 'R
 const clip = (text, max) => (text.length > max ? `${text.slice(0, max)}\n[…tronqué]` : text)
 
 /** Résumé du début du fil par le modèle local ; vide si LM Studio ne répond pas. */
-async function summarize(lines, apiKey) {
+async function summarize(lines) {
   if (!lines.length) return ''
   try {
-    const r = await fetch(`${LMSTUDIO}/v1/chat/completions`, {
+    const r = await fetch(`${LMSTUDIO}/api/v1/chat`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}) },
+      headers: lmStudioHeaders(),
       body: JSON.stringify({
         model: SUMMARY_MODEL,
-        reasoning_effort: 'none',
-        max_tokens: 400,
-        messages: [
-          { role: 'system', content: 'Résume en français, en 120 mots au plus, les faits, décisions et questions ouvertes de cette discussion d’équipe. Pas de préambule.' },
-          { role: 'user', content: clip(lines.join('\n\n'), 60000) },
-        ],
+        system_prompt: 'Résume en français, en 120 mots au plus, les faits, décisions et questions ouvertes de cette discussion d’équipe. Pas de préambule.',
+        input: clip(lines.join('\n\n'), 60000),
+        max_output_tokens: 400,
+        store: false,
       }),
       signal: AbortSignal.timeout(120_000),
     })
+    if (!r.ok) return ''
     const data = await r.json()
-    return String(data?.choices?.[0]?.message?.content || '').trim()
+    return String(data?.output?.filter((item) => item?.type === 'message').map((item) => item.content ?? '').join('\n') || '').trim()
   } catch {
     return ''
   }
@@ -222,16 +275,16 @@ function extractToolCalls(text) {
 }
 
 /** Prompt selon le type d'intervention : discussion réduite au strict nécessaire. */
-const promptFor = (messages, apiKey, self) =>
-  gatewayState.mode === 'chat' ? chatPrompt(messages, self) : compactPrompt(messages, apiKey)
+const promptFor = (messages, self) =>
+  gatewayState.mode === 'chat' ? chatPrompt(messages, self) : compactPrompt(messages)
 
-async function compactPrompt(messages, apiKey) {
+async function compactPrompt(messages) {
   const turns = cleanTurns(messages)
   const instruction = turns.pop()
   if (!instruction) return ''
   const recent = turns.slice(-KEEP_RECENT)
   const older = turns.slice(0, -KEEP_RECENT).map((m) => `${LABEL[m.role] || m.role}: ${m.text}`)
-  const summary = await summarize(older, apiKey)
+  const summary = await summarize(older)
   const parts = []
   if (summary) parts.push(`### RÉSUMÉ DU DÉBUT DU FIL\n${summary}`)
   for (const m of recent) parts.push(`### ${LABEL[m.role] || m.role.toUpperCase()}\n${clip(m.text, RECENT_MAX_CHARS)}`)
@@ -260,6 +313,14 @@ function run(command, args, { input, cwd, timeoutMs, env, signal = gatewayState.
     child.on('close', (code) => { clearTimeout(timer); signal?.removeEventListener('abort', kill); resolve({ code, out, err }) })
     child.stdin.end(input)
   })
+}
+
+function cliFailure(provider, detail) {
+  const permanent = /ENOENT|command not found|not logged in|login required|unauthori[sz]ed|authentication required|invalid (?:api )?(?:key|token)|unknown model|model.{0,40}not found|subscription.{0,30}expired|quota exceeded/i.test(detail)
+  const code = /ENOENT|command not found/i.test(detail) ? 'CLI_NOT_AVAILABLE'
+    : /login|auth|unauthori[sz]ed|key|token/i.test(detail) ? 'CLI_AUTH_REQUIRED'
+      : 'CLI_GENERATION_FAILED'
+  return Object.assign(new Error(`${provider} a échoué : ${detail.slice(-800)}`), { code, retryable: !permanent })
 }
 
 // Longueur des réponses selon le type d'intervention (levier 2). Le budget est écrit dans la
@@ -298,7 +359,7 @@ function parseClaudeResult(r, sessionId) {
   let data
   try { data = JSON.parse(r.out) } catch {}
   if (r.code !== 0 || !data || data.is_error) {
-    throw new Error(`claude -p a échoué (${r.code}) : ${String(data?.result || r.err || r.out).slice(-800)}`)
+    throw cliFailure('Claude', String(data?.result || r.err || r.out || `code ${r.code}`))
   }
   const u = data.usage || {}
   const input = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0)
@@ -411,9 +472,9 @@ async function askCodex(prompt, cwd, signal, mode = gatewayState.mode, sandbox =
         if (u) { input += u.input_tokens || 0; output += u.output_tokens || 0 }
       } catch {}
     }
-    if (r.code !== 0 && !text) {
+    if (r.code !== 0) {
       const tail = (r.err || r.out).split(/\r?\n/).filter((l) => /error|limit/i.test(l)).slice(-3).join('\n')
-      throw new Error(`codex exec a échoué (${r.code}) : ${tail || (r.err || r.out).slice(-800)}`)
+      throw cliFailure('Codex', tail || (r.err || r.out).slice(-800) || `code ${r.code}`)
     }
     return { text, input, output }
   } finally {
@@ -629,7 +690,7 @@ function greetInstruction(turns) {
 }
 
 /** Tour de Claude : prompt compact (ou suite de session reprise), puis appel du CLI. */
-async function claudeTurn(messages, apiKey, cwd) {
+async function claudeTurn(messages, cwd) {
   const turns = cleanTurns(messages)
   const key = `${gatewayState.sessionKey || 'default'}|${process.env.DANDY_CLAUDE_MODEL || 'opus'}`
   let session = RESUME ? claudeSessions.get(key) : undefined
@@ -640,7 +701,7 @@ async function claudeTurn(messages, apiKey, cwd) {
   const prompt = gatewayState.mode === 'greet'
     ? `${greetInstruction(turns)}${budget()}`
     : gatewayState.mode === 'chat' ? chatPrompt(messages, 'Claude')
-    : session ? deltaPrompt(turns.slice(session.sent)) : await compactPrompt(messages, apiKey)
+    : session ? deltaPrompt(turns.slice(session.sent)) : await compactPrompt(messages)
   if (process.env.DANDY_DEBATE_DEBUG) writeFileSync(join(tmpdir(), 'dandy-gateway-last-prompt.txt'), prompt)
   const result = await askClaude(prompt, cwd, session?.id)
   // +1 : la réponse de Claude reviendra dans le fil, il l'a déjà dans sa session.
@@ -688,7 +749,6 @@ async function completions(req, res, body) {
     gatewayState.strategyText = undefined
     return sendCompletion(res, body, model, { text: text || 'Aucun résultat de stratégie disponible.', input: 0, output: 0 })
   }
-  const apiKey = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '')
   const cwd = gatewayState.cwd
   const who = model.startsWith('codex') ? 'codex' : 'claude'
   // Claude ou Codex choisi comme modèle de la séance, qui répond directement à l'humain
@@ -744,8 +804,8 @@ async function completions(req, res, body) {
         // Salutation : consigne seule, hors dossier de projet (pas d'AGENTS.md à lire).
         ? await askCodex(`${greetInstruction(cleanTurns(body.messages))}${budget()}`, tmpdir())
         // Discussion : hors dossier de projet, comme Claude ; débat et revue lisent le code.
-        : await askCodex(await promptFor(body.messages, apiKey, 'Codex'), NO_PROJECT_MODES.has(gatewayState.mode) ? tmpdir() : cwd))
-      : await claudeTurn(body.messages, apiKey, cwd)
+        : await askCodex(await promptFor(body.messages, 'Codex'), NO_PROJECT_MODES.has(gatewayState.mode) ? tmpdir() : cwd))
+      : await claudeTurn(body.messages, cwd)
     addUsage(who, result)
     if (toolHint) {
       const { calls, rest } = extractToolCalls(result.text)
@@ -765,7 +825,7 @@ export function startGateway(port, logger) {
     req.on('data', (d) => { chunks.push(d) })
     req.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8')
-      if (req.method === 'GET' && req.url.startsWith('/usage')) return sendJson(res, 200, { ...gatewayState.usage, groupOn: gatewayState.groupOn, groupSuppressed: gatewayState.strategy !== 'solo', debating: gatewayState.debating > 0, strategy: gatewayState.strategy || 'solo', strategyRunning: gatewayState.strategyRunning, strategyStep: gatewayState.strategyStep, taskRunning: gatewayState.taskRunning, groupRunning: gatewayState.groupRunning })
+      if (req.method === 'GET' && req.url.startsWith('/usage')) return sendJson(res, 200, { ...gatewayState.usage, groupOn: gatewayState.groupOn, debating: gatewayState.debating > 0, strategy: gatewayState.strategy || 'solo', strategyRunning: gatewayState.strategyRunning, strategyStep: gatewayState.strategyStep, taskRunning: gatewayState.taskRunning, groupRunning: gatewayState.groupRunning })
       if (req.method === 'GET' && req.url.startsWith('/v1/models')) {
         return sendJson(res, 200, { object: 'list', data: MODELS.map((m) => ({ ...m, object: 'model' })) })
       }
