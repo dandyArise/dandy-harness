@@ -196,6 +196,14 @@ function textOf(message) {
   return (message?.content ?? []).filter((b) => b?.type === 'text').map((b) => b.text).join('\n')
 }
 
+export function recoverDebateState(messages, current) {
+  if (!current || !Array.isArray(messages) || !messages.some((message) => message?.role === 'user'
+    && /^\[Débat · (?:Synthèse|Spécification)/.test(textOf(message)))) return undefined
+  return { po: { provider: current.provider, model: current.model },
+    architect: current.provider === ARCHITECT.provider ? DEVELOPER : ARCHITECT,
+    running: false, stop: false }
+}
+
 /** Dernier message humain (hors consignes postées par ce plugin) et ce qui le suit. */
 function lastHumanTurn(agent) {
   let messages
@@ -506,13 +514,24 @@ function handle(invocation) {
   }
   if (!input) return { kind: 'error', text: USAGE }
 
+  // L'état en mémoire disparaît au redémarrage, alors que le débat reste dans la séance.
+  if (!state?.po && (command === 'relancer' || command === 'valider')) {
+    let messages = []
+    try { messages = agent.session.deriveMessages() ?? [] } catch {}
+    const current = agent.model.current?.()
+    state = recoverDebateState(messages, current)
+    if (state) {
+      states.set(agent.id, state)
+    }
+  }
+
   if (command === 'valider') {
-    if (!state) return { kind: 'error', text: 'Aucune spécification à valider : lance d’abord /debat <besoin>.' }
+    if (!state?.po) return { kind: 'error', text: 'Aucune synthèse à valider : lance d’abord /debat <besoin>.' }
     launchDebate(agent, state, () => runImplementation(agent, state))
     return { kind: 'success', text: 'Spécification validée : Codex implémente, puis Claude relit.' }
   }
   if (command === 'relancer') {
-    if (!state) return { kind: 'error', text: 'Aucun débat à relancer : lance d’abord /debat <besoin>.' }
+    if (!state?.po) return { kind: 'error', text: 'Aucun débat à relancer : lance d’abord /debat <besoin>.' }
     const opening = arg
       ? `L’humain relance le débat avec cette consigne : « ${arg} ». Reprends à partir de là.`
       : 'L’humain relance le débat pour de nouveaux allers-retours : reprends là où vous en étiez.'
@@ -521,13 +540,13 @@ function handle(invocation) {
   }
 
   const current = agent.model.current?.()
-  if (!current) return { kind: 'error', text: 'Choisis d’abord le modèle du PO dans le sélecteur de modèle.' }
-  // Sans modèle local : si Claude est choisi comme PO, Codex tient le rôle d'architecte.
+  if (!current) return { kind: 'error', text: 'Choisis d’abord un modèle dans le sélecteur.' }
+  // Le second participant est distinct du modèle de séance.
   const architect = current.provider === ARCHITECT.provider ? DEVELOPER : ARCHITECT
   state = { po: { provider: current.provider, model: current.model }, architect, running: false, stop: false }
   states.set(agent.id, state)
   launchDebate(agent, state, () => runRounds(agent, state, `Voici le besoin exprimé par l’humain : « ${input} ». Ouvre le débat avec ton analyse.`))
-  return { kind: 'success', text: `Débat lancé : PO (${leadName(current)}) ↔ architecte (${architect === DEVELOPER ? 'Codex' : 'Claude'}), ${MAX_ROUNDS} allers-retours au maximum.` }
+  return { kind: 'success', text: `Débat lancé : ${leadName(current)} et ${architect === DEVELOPER ? 'Codex' : 'Claude'}, ${MAX_ROUNDS} allers-retours au maximum.` }
 }
 
 export function apply(ctx) {
@@ -536,7 +555,7 @@ export function apply(ctx) {
   ctx.commands.register({
     definitionId: 'dandy-debate',
     name: 'debat',
-    description: 'Débat PO ↔ architecte, puis implémentation par Codex après validation',
+    description: 'Débat sans rôles imposés, puis implémentation par Codex après validation',
     input: { hint: '<besoin> | relancer [consigne] | valider | stop' },
     handler: (invocation) => handle(invocation),
   })
